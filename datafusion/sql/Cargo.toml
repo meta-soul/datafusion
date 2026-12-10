@@ -57,6 +57,9 @@ bigdecimal = { workspace = true }
 chrono = { workspace = true }
 datafusion-common = { workspace = true, features = ["sql"] }
 datafusion-expr = { workspace = true, features = ["sql"] }
+# Built-in `count` implements INTERSECT ALL / EXCEPT ALL without resolving
+# (possibly user-shadowed) functions through the ContextProvider.
+datafusion-functions-aggregate = { workspace = true }
 datafusion-functions-nested = { workspace = true, features = ["sql"] }
 indexmap = { workspace = true }
 log = { workspace = true }

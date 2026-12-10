@@ -468,6 +468,12 @@ impl Unparser<'_> {
     /// derived relation below an already rendered projection.
     fn derived_input_alias(plan: &LogicalPlan) -> Option<&'static str> {
         match plan {
+            // Merged USING keys are transparent; the join below recreates them.
+            LogicalPlan::Projection(projection)
+                if is_using_merged_key_projection(projection) =>
+            {
+                Self::derived_input_alias(projection.input.as_ref())
+            }
             LogicalPlan::Projection(_) => Some("derived_projection"),
             LogicalPlan::Limit(_) => Some("derived_limit"),
             LogicalPlan::Sort(_) => Some("derived_sort"),
@@ -501,6 +507,11 @@ impl Unparser<'_> {
         }
 
         match plan {
+            LogicalPlan::Projection(projection)
+                if is_using_merged_key_projection(projection) =>
+            {
+                Self::derived_input_scope(projection.input.as_ref(), select)
+            }
             LogicalPlan::Projection(projection) => {
                 let alias = Self::derived_input_alias(projection.input.as_ref())?;
                 let qualified_projection = projection.expr.iter().any(|expr| {
@@ -608,6 +619,17 @@ impl Unparser<'_> {
         alias: Option<ast::TableAlias>,
         lateral: bool,
     ) -> Result<()> {
+        // A merged-key projection is transparent in a derived table: the join
+        // below it recreates the merged keys when its SQL is planned again.
+        // Wrapping the projection itself would render one wildcard per input.
+        let plan = match plan {
+            LogicalPlan::Projection(projection)
+                if is_using_merged_key_projection(projection) =>
+            {
+                projection.input.as_ref()
+            }
+            _ => plan,
+        };
         let preserve_names = matches!(plan, LogicalPlan::Projection(_))
             && alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
         let mut derived_builder = DerivedRelationBuilder::default();
@@ -1651,10 +1673,20 @@ impl Unparser<'_> {
                                 return internal_err!("Right projection is missing");
                             };
 
-                            let projection = left_projection
+                            let mut projection: Vec<_> = left_projection
                                 .into_iter()
                                 .chain(right_projection)
                                 .collect();
+                            // A USING join's wildcard already merges the key
+                            // columns, so one `*` describes both inputs. Two
+                            // wildcards would expand the merged key twice.
+                            if join.join_constraint == JoinConstraint::Using
+                                && projection.iter().all(|item| {
+                                    matches!(item, ast::SelectItem::Wildcard(_))
+                                })
+                            {
+                                projection.truncate(1);
+                            }
                             select.projection(projection);
                         }
                     }

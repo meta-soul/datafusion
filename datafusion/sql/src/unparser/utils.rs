@@ -9,6 +9,7 @@ use super::{
     rewrite::TableAliasRewriter,
 };
 use datafusion_common::{
+    is_using_merged_key_qualifier,
     Column, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
     assert_eq_or_internal_err, internal_err,
     tree_node::{Transformed, TransformedResult, TreeNode},
@@ -602,11 +603,20 @@ pub(crate) fn sqlite_date_trunc_to_sql(
 pub(crate) fn filter_depends_on_input_alias(filter: &Filter) -> bool {
     match filter.input.as_ref() {
         LogicalPlan::Projection(projection) => {
+            // Merged USING keys are columns of the join output, not aliases
+            // that force the filter into a derived table.
             let alias = projection
                 .expr
                 .iter()
                 .filter_map(|e| match e {
-                    Expr::Alias(a) => Some((&a.relation, &a.name)),
+                    Expr::Alias(a)
+                        if !a
+                            .relation
+                            .as_ref()
+                            .is_some_and(is_using_merged_key_qualifier) =>
+                    {
+                        Some((&a.relation, &a.name))
+                    }
                     _ => None,
                 })
                 .collect::<HashSet<_>>();
