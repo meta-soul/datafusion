@@ -446,6 +446,11 @@ impl ExternalSorter {
         self.reservation.size()
     }
 
+    /// Return the consumer used for buffered sort memory.
+    fn consumer(&self) -> &MemoryConsumer {
+        self.reservation.consumer()
+    }
+
     /// How much memory is reserved for the merge phase?
     #[cfg(test)]
     fn merge_reservation_size(&self) -> usize {
@@ -543,6 +548,81 @@ impl ExternalSorter {
         if result.is_err() {
             self.abort_in_progress_spill().await;
         }
+        result
+    }
+
+    /// Spill enough buffered batches to release at least `target_bytes` of
+    /// reserved memory.
+    ///
+    /// Called from the async input loop when the memory pool directs this
+    /// consumer to spill. If the target covers all buffered memory or batches
+    /// share input buffers, all buffered batches are spilled.
+    async fn spill_to_target(&mut self, target_bytes: usize) -> Result<()> {
+        if target_bytes == 0 || self.in_mem_batches.is_empty() {
+            return Ok(());
+        }
+
+        let total = self.reservation.size();
+        if target_bytes >= total || self.in_mem_batches.len() == 1 {
+            return self.sort_and_spill_in_mem_batches().await;
+        }
+
+        // Find the smallest leading prefix whose reservation covers the
+        // target. Shared buffers make a prefix split ambiguous, so spill all
+        // buffered batches in that case.
+        let mut counter = self.new_buffered_batches_counter();
+        let mut sizes = Vec::with_capacity(self.in_mem_batches.len());
+        let mut shares_buffers = false;
+        for batch in &self.in_mem_batches {
+            let memory_size = get_record_batch_memory_size(batch);
+            let sliced_size = batch.get_sliced_size()?;
+            let retained = counter
+                .as_mut()
+                .map_or(memory_size, |counter| counter.count_batch(batch));
+            shares_buffers |= retained < memory_size;
+            sizes.push(get_reserved_bytes_for_record_batch_size(
+                retained,
+                sliced_size,
+            ));
+        }
+        if shares_buffers {
+            return self.sort_and_spill_in_mem_batches().await;
+        }
+
+        let mut prefix_bytes = 0usize;
+        let mut split_index = 0usize;
+        while split_index < sizes.len() && prefix_bytes < target_bytes {
+            prefix_bytes = prefix_bytes.saturating_add(sizes[split_index]);
+            split_index += 1;
+        }
+        if split_index >= self.in_mem_batches.len() {
+            return self.sort_and_spill_in_mem_batches().await;
+        }
+
+        debug_assert!(prefix_bytes <= total);
+        let remaining_bytes = total.saturating_sub(prefix_bytes);
+        // `split` moves the remaining batches' reservation aside while
+        // `self.reservation` keeps the prefix reservation used by the spill.
+        let remaining_reservation = self.reservation.split(remaining_bytes);
+        let remaining_batches = self.in_mem_batches.split_off(split_index);
+        let counter_enabled = self.in_mem_batches_counter.is_some();
+
+        let result = self.try_sort_and_spill_in_mem_batches().await;
+        if result.is_err() {
+            self.abort_in_progress_spill().await;
+        }
+
+        // Restore the buffered tail and its reservation. The spilled prefix
+        // has already released its reservation.
+        self.in_mem_batches = remaining_batches;
+        self.in_mem_batches_counter = counter_enabled.then(|| {
+            let mut counter = RecordBatchMemoryCounter::new();
+            for batch in &self.in_mem_batches {
+                counter.count_batch(batch);
+            }
+            counter
+        });
+        self.reservation = remaining_reservation;
         result
     }
 
@@ -1838,21 +1918,86 @@ impl ExecutionPlan for SortExec {
                     context.runtime_env(),
                 )?;
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
+                let mut pressure = context
+                    .memory_pool()
+                    .subscribe_pressure_for(sorter.consumer());
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {
-                        while let Some(batch) = input.next().await {
-                            let batch = match batch {
-                                Ok(batch) => batch,
-                                Err(error) => {
-                                    sorter.abort_in_progress_spill().await;
-                                    return Err(error);
+                        let mut last_spill_request_id = 0u64;
+                        let consume_result: Result<()> = async {
+                            // Handle a pressure target that was already active
+                            // when the subscription was created.
+                            if let Some(subscription) = pressure.as_ref() {
+                                let request = subscription.snapshot();
+                                if request.spill_target_bytes > 0
+                                    && request.request_id != last_spill_request_id
+                                {
+                                    sorter
+                                        .spill_to_target(request.spill_target_bytes)
+                                        .await?;
+                                    last_spill_request_id = request.request_id;
                                 }
-                            };
-                            if let Err(error) = sorter.insert_batch(batch).await {
-                                sorter.abort_in_progress_spill().await;
-                                return Err(error);
                             }
+
+                            loop {
+                                let next_batch =
+                                    if let Some(subscription) = pressure.as_mut() {
+                                        let mut handled_pressure = false;
+                                        let mut pressure_closed = false;
+                                        let batch = tokio::select! {
+                                            biased;
+                                            changed = subscription.changed() => {
+                                                match changed {
+                                                    Ok(()) => {
+                                                        let request =
+                                                            subscription.snapshot();
+                                                        if request.spill_target_bytes > 0
+                                                            && request.request_id
+                                                                != last_spill_request_id
+                                                        {
+                                                            sorter
+                                                                .spill_to_target(
+                                                                    request.spill_target_bytes,
+                                                                )
+                                                                .await?;
+                                                            last_spill_request_id =
+                                                                request.request_id;
+                                                        }
+                                                        handled_pressure = true;
+                                                        None
+                                                    }
+                                                    Err(_) => {
+                                                        pressure_closed = true;
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            batch = input.next() => batch,
+                                        };
+                                        if handled_pressure {
+                                            continue;
+                                        }
+                                        if pressure_closed {
+                                            pressure = None;
+                                            continue;
+                                        }
+                                        batch
+                                    } else {
+                                        input.next().await
+                                    };
+                                let Some(batch) = next_batch else {
+                                    break;
+                                };
+                                sorter.insert_batch(batch?).await?;
+                            }
+                            Ok(())
+                        }
+                        .await;
+
+                        if let Err(error) = consume_result {
+                            sorter.abort_in_progress_spill().await;
+                            return Err(error);
                         }
                         drop(input);
                         sorter.sort().await

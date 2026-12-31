@@ -128,7 +128,7 @@ use datafusion_common::instant::Instant;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, internal_err,
 };
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::{MemoryReservation, PressureSubscription};
 use datafusion_execution::{
     SendableRecordBatchStream, SpillFile, TryEmitter, async_try_stream,
 };
@@ -260,6 +260,10 @@ pub(crate) struct BitwiseSortMergeJoinStream {
     // matching existing SMJ (which tracks only the buffered side). The outer
     // batch is a single batch at a time and cannot be spilled.
     reservation: MemoryReservation,
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
     spill_manager: SpillManager,
     runtime_env: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
     inner_buffer_size: usize,
@@ -316,6 +320,9 @@ impl BitwiseSortMergeJoinStream {
         let baseline_metrics = BaselineMetrics::new(metrics, partition);
         let peak_mem_used =
             MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition);
+        let pressure = runtime_env
+            .memory_pool
+            .subscribe_pressure_for(reservation.consumer());
 
         let mut state = Self {
             join_type,
@@ -344,6 +351,8 @@ impl BitwiseSortMergeJoinStream {
             join_time,
             join_time_start: None,
             reservation,
+            pressure,
+            last_spill_request_id: 0,
             spill_manager,
             runtime_env,
             inner_buffer_size: 0,
@@ -452,6 +461,26 @@ impl BitwiseSortMergeJoinStream {
         self.inner_buffer_size = 0;
         // Should succeed now — inner buffer has been spilled.
         self.try_resize_reservation()
+    }
+
+    /// Handle a directed pressure request by spilling the in-memory inner key
+    /// buffer of the current group.
+    fn handle_pressure(
+        &mut self,
+        writer: &mut Option<InProgressSpillFile>,
+    ) -> Result<()> {
+        let Some(request) = self.pressure.as_ref().map(|p| p.snapshot()) else {
+            return Ok(());
+        };
+        if request.spill_target_bytes > 0
+            && request.request_id != self.last_spill_request_id
+        {
+            if !self.inner_key_buffer.is_empty() {
+                self.spill_inner_key_buffer(writer)?;
+            }
+            self.last_spill_request_id = request.request_id;
+        }
+        Ok(())
     }
 
     /// Clear inner key group state after processing. Does not resize the
@@ -650,8 +679,12 @@ impl BitwiseSortMergeJoinStream {
         self.clear_inner_key_group();
         let mut writer: Option<InProgressSpillFile> = None;
 
-        while let Some(inner_batch) = &self.inner_batch {
-            let num_inner = inner_batch.num_rows();
+        loop {
+            self.handle_pressure(&mut writer)?;
+            let num_inner = match &self.inner_batch {
+                Some(inner_batch) => inner_batch.num_rows(),
+                None => break,
+            };
             let from = self.inner_offset;
             let group_end =
                 find_key_group_end(self.get_inner_self_cmp()?, from, num_inner);
@@ -685,6 +718,7 @@ impl BitwiseSortMergeJoinStream {
                     })?;
                 }
             }
+            self.handle_pressure(&mut writer)?;
 
             if group_end < num_inner {
                 self.inner_offset = group_end;

@@ -39,9 +39,11 @@ use std::{
 };
 
 use super::{
-    MemoryConsumer, MemoryDriftTracker, MemoryLimit, MemoryPool, MemoryReservation,
+    MemoryConsumer, MemoryDriftTracker, MemoryLimit, MemoryOwner, MemoryPool,
+    MemoryReservation, PressureSnapshot, PressureSubscription,
 };
 use datafusion_common::Result;
+use futures::future::BoxFuture;
 
 /// Wraps a [`MemoryPool`], recording the high-water mark of
 /// [`MemoryPool::reserved`] as reservations come and go.
@@ -228,6 +230,36 @@ impl MemoryPool for PeakRecordingPool {
 
     fn memory_limit(&self) -> MemoryLimit {
         self.inner.memory_limit()
+    }
+
+    fn pressure_snapshot(&self) -> Option<PressureSnapshot> {
+        self.inner.pressure_snapshot()
+    }
+
+    fn subscribe_pressure_for(
+        &self,
+        consumer: &MemoryConsumer,
+    ) -> Option<PressureSubscription> {
+        self.inner.subscribe_pressure_for(consumer)
+    }
+
+    fn set_owner_quota(&self, owner: &MemoryOwner, quota: Option<usize>) -> Result<()> {
+        self.inner.set_owner_quota(owner, quota)
+    }
+
+    fn wait_for_pressure_below(
+        &self,
+        target_used: usize,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        self.inner.wait_for_pressure_below(target_used)
+    }
+
+    fn cancel_owner(&self, owner: &MemoryOwner) {
+        self.inner.cancel_owner(owner);
+    }
+
+    fn is_owner_cancelled(&self, owner: &MemoryOwner) -> bool {
+        self.inner.is_owner_cancelled(owner)
     }
 }
 

@@ -42,7 +42,9 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_common_runtime::JoinSet;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::stream::BoxStream;
@@ -62,6 +64,7 @@ use crate::joins::utils::{OnceAsync, OnceFut};
 use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, SpillMetrics,
 };
+use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::RecordBatchStreamAdapter;
@@ -340,12 +343,20 @@ async fn buffer_body(
             MemoryConsumer::new(format!("MaterializedCte[{name}][{partition}]"))
                 .with_can_spill(true)
                 .register(context.memory_pool());
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
         let spill_manager = spill_manager.clone();
         let buffered_rows = buffered_rows.clone();
         join_set.spawn(async move {
-            let result =
-                buffer_partition(stream, reservation, &spill_manager, &buffered_rows)
-                    .await;
+            let result = buffer_partition(
+                stream,
+                reservation,
+                &spill_manager,
+                &buffered_rows,
+                pressure,
+            )
+            .await;
             (partition, result)
         });
     }
@@ -377,24 +388,129 @@ async fn buffer_body(
     })
 }
 
+/// Move the buffered in-memory prefix to a spill file, preserving order
+/// relative to any later batches already in an in-progress spill file.
+fn spill_buffered_prefix(
+    batches: &mut Vec<RecordBatch>,
+    spill: &mut Option<InProgressSpillFile>,
+    spill_files: &mut Vec<Arc<dyn SpillFile>>,
+    spill_manager: &SpillManager,
+    max_spilled_batch_size: &mut usize,
+    reservation: &MemoryReservation,
+) -> Result<()> {
+    // Finish any in-progress spill file first; it contains batches after the
+    // in-memory prefix and must be read after the new prefix file.
+    if let Some(mut file) = spill.take()
+        && let Some(finished) = file.finish()?
+    {
+        spill_files.push(finished);
+    }
+
+    let mut file = spill_manager.create_in_progress_file("MaterializedCte")?;
+    for batch in batches.drain(..) {
+        let size = file.append_batch(&batch)?;
+        *max_spilled_batch_size = (*max_spilled_batch_size).max(size);
+    }
+    if let Some(finished) = file.finish()? {
+        spill_files.insert(0, finished);
+    }
+    reservation.free();
+    Ok(())
+}
+
 async fn buffer_partition(
     mut stream: SendableRecordBatchStream,
     reservation: MemoryReservation,
     spill_manager: &SpillManager,
     buffered_rows: &crate::metrics::Count,
+    mut pressure: Option<PressureSubscription>,
 ) -> Result<BufferedPartition> {
     let mut batches = vec![];
-    let mut spill = None;
+    let mut spill_files = vec![];
+    let mut spill: Option<InProgressSpillFile> = None;
+    let mut spilled = false;
     let mut max_spilled_batch_size = 0;
-    while let Some(batch) = stream.next().await.transpose()? {
+    let mut last_spill_request_id = 0u64;
+
+    let initial_request = pressure.as_ref().map(|pressure| pressure.snapshot());
+    if let Some(request) = initial_request
+        && request.spill_target_bytes > 0
+        && request.request_id != last_spill_request_id
+    {
+        if !batches.is_empty() {
+            spill_buffered_prefix(
+                &mut batches,
+                &mut spill,
+                &mut spill_files,
+                spill_manager,
+                &mut max_spilled_batch_size,
+                &reservation,
+            )?;
+            spilled = true;
+        }
+        last_spill_request_id = request.request_id;
+    }
+
+    loop {
+        let next = if let Some(subscription) = pressure.as_mut() {
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = tokio::select! {
+                biased;
+                changed = subscription.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            let request = subscription.snapshot();
+                            if request.spill_target_bytes > 0
+                                && request.request_id != last_spill_request_id
+                            {
+                                if !batches.is_empty() {
+                                    spill_buffered_prefix(
+                                        &mut batches,
+                                        &mut spill,
+                                        &mut spill_files,
+                                        spill_manager,
+                                        &mut max_spilled_batch_size,
+                                        &reservation,
+                                    )?;
+                                    spilled = true;
+                                }
+                                last_spill_request_id = request.request_id;
+                            }
+                            handled_pressure = true;
+                            None
+                        }
+                        Err(_) => {
+                            pressure_closed = true;
+                            None
+                        }
+                    }
+                }
+                batch = stream.next() => batch,
+            };
+            if handled_pressure {
+                continue;
+            }
+            if pressure_closed {
+                pressure = None;
+                continue;
+            }
+            item
+        } else {
+            stream.next().await
+        };
+        let Some(batch) = next else {
+            break;
+        };
+        let batch = batch?;
         buffered_rows.add(batch.num_rows());
-        // Once a partition spills, every later batch goes to the same file,
-        // so replay keeps the order of the partition.
-        if spill.is_none() && reservation.try_grow(batch.get_array_memory_size()).is_ok()
-        {
+        // Once a partition spills, every later batch goes to disk, so replay
+        // keeps the order of the partition.
+        if !spilled && reservation.try_grow(batch.get_array_memory_size()).is_ok() {
             batches.push(batch);
             continue;
         }
+        spilled = true;
         if spill.is_none() {
             spill = Some(spill_manager.create_in_progress_file("MaterializedCte")?);
         }
@@ -403,13 +519,14 @@ async fn buffer_partition(
             max_spilled_batch_size = max_spilled_batch_size.max(size);
         }
     }
-    let spill_file = match spill {
-        Some(mut file) => file.finish()?,
-        None => None,
-    };
+    if let Some(mut file) = spill
+        && let Some(finished) = file.finish()?
+    {
+        spill_files.push(finished);
+    }
     Ok(BufferedPartition {
         batches,
-        spill_files: spill_file.into_iter().collect(),
+        spill_files,
         max_spilled_batch_size,
         reservation,
     })
@@ -859,6 +976,7 @@ mod tests {
     use arrow::array::{Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::stats::Precision;
+    use datafusion_execution::memory_pool::{MemoryPool, PressureAwareMemoryPool};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::expressions::{col, lit};
 
@@ -1036,6 +1154,63 @@ mod tests {
                 .collect();
             assert_eq!(values, (0..10_000).collect::<Vec<_>>());
         }
+        assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spills_body_on_soft_pressure() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batches = (0..10)
+            .map(|i| {
+                let values = Int32Array::from_iter_values(i * 1000..(i + 1) * 1000);
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let body = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let mut once = buffer.materialize(Arc::clone(&context))?;
+        let output = std::future::poll_fn(|cx| once.get_shared(cx)).await?;
+        assert!(
+            !output.partitions[0].spill_files.is_empty(),
+            "soft pressure should spill the CTE body"
+        );
+
+        let stream = scan
+            .bind(Arc::clone(&buffer))
+            .execute(0, Arc::clone(&context))?;
+        let batches = collect(stream).await?;
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(values, (0..10_000).collect::<Vec<_>>());
+
+        drop((once, output, exec, buffer));
         assert_eq!(context.memory_pool().reserved(), 0);
         Ok(())
     }

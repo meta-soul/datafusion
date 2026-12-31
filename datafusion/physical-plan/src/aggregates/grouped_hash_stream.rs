@@ -51,7 +51,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_execution::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, MergeMemoryPool,
+    MemoryConsumer, MemoryPool, MemoryReservation, MergeMemoryPool, PressureSubscription,
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::PhysicalSortExpr;
@@ -379,6 +379,12 @@ pub(crate) struct GroupedHashAggregateStream {
 
     /// Reduction factor metric, calculated as `output_rows/input_rows` (only for partial aggregation)
     reduction_factor: Option<metrics::RatioMetrics>,
+
+    /// Directed memory pressure subscription for the spillable merge consumer.
+    pressure: Option<PressureSubscription>,
+
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 impl GroupedHashAggregateStream {
@@ -551,6 +557,7 @@ impl GroupedHashAggregateStream {
         ));
         let reservation = MemoryConsumer::new("GroupedHashAggregateStream state")
             .register(&(Arc::clone(&merge_pool) as Arc<dyn MemoryPool>));
+        let pressure = merge_pool.pressure_subscription();
         timer.done();
 
         let exec_state = ExecutionState::ReadingInput;
@@ -642,6 +649,8 @@ impl GroupedHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             skip_aggregation_probe,
             reduction_factor,
+            pressure,
+            last_spill_request_id: 0,
         })
     }
 }
@@ -656,6 +665,28 @@ impl Stream for GroupedHashAggregateStream {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
         loop {
+            // The legacy stream is synchronous. Check for a directed spill
+            // request on each poll; hard-limit allocation failures remain the
+            // fallback when the stream is not polled while pressure is active.
+            if matches!(&self.exec_state, ExecutionState::ReadingInput)
+                && self.oom_mode == OutOfMemoryMode::Spill
+                && let Some(pressure) = self.pressure.as_ref()
+            {
+                let request = pressure.snapshot();
+                if request.spill_target_bytes > 0
+                    && request.request_id != self.last_spill_request_id
+                {
+                    if !self.group_values.is_empty() {
+                        self.spill()?;
+                        let batch_size = self.batch_size;
+                        self.clear_shrink(batch_size);
+                        self.update_memory_reservation()?;
+                    }
+                    self.last_spill_request_id = request.request_id;
+                    continue;
+                }
+            }
+
             match &self.exec_state {
                 ExecutionState::ReadingInput => 'reading_input: {
                     match ready!(self.input.poll_next_unpin(cx)) {
@@ -1080,7 +1111,11 @@ impl GroupedHashAggregateStream {
 
         // emit reduces the memory usage. Ignore Err from update_memory_reservation. Even if it is
         // over the target memory size after emission, we can emit again rather than returning Err.
-        let _ = self.update_memory_reservation();
+        // On the spill path, keep the reservation until `spill()` transfers it to the sort
+        // workspace instead of releasing it to the pool before reacquiring it.
+        if !spilling {
+            let _ = self.update_memory_reservation();
+        }
         let batch = RecordBatch::try_new(schema, output)?;
         debug_assert!(batch.num_rows() > 0);
 
@@ -1227,10 +1262,10 @@ impl GroupedHashAggregateStream {
         };
 
         // Free accumulated state now that data has been emitted into `emit`.
-        // This must happen before reserving sort memory so the pool has room.
-        // Use 0 to minimize allocated capacity and maximize memory available for sorting.
+        // The reservation itself is retained and transferred to the sort
+        // workspace below, so another consumer cannot take it between emit and
+        // sort.
         self.clear_shrink(0);
-        self.update_memory_reservation()?;
 
         let batch_size_ratio = self.batch_size as f32 / emit.num_rows() as f32;
         let batch_memory = get_record_batch_memory_size(&emit);
@@ -1243,8 +1278,9 @@ impl GroupedHashAggregateStream {
             + (emit.get_sliced_size()? as f32 * batch_size_ratio) as usize)
             .min(batch_memory * 2);
 
-        // If we can't grow even that, we have no choice but to return an error since we can't spill to disk without sorting the data first.
-        self.reservation.try_grow(sort_memory).map_err(|err| {
+        // Keep the already-held reservation for sorting. Only grow the
+        // difference if the sort estimate exceeds what was retained.
+        self.reservation.try_resize(sort_memory).map_err(|err| {
             resources_datafusion_err!(
                 "Failed to reserve memory for sort during spill: {err}"
             )
@@ -1263,8 +1299,8 @@ impl GroupedHashAggregateStream {
                 "HashAggSpill",
             )?;
 
-        // Shrink the memory we allocated for sorting as the sorting is fully done at this point.
-        self.reservation.shrink(sort_memory);
+        // Sorting is fully done; release the sort workspace.
+        self.reservation.free();
 
         match spillfile {
             Some((spillfile, max_record_batch_memory)) => {

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, assert_ne_or_internal_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -121,6 +123,10 @@ struct Aggregating {
     hash_table: AggregateHashTable<SingleMarker>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 struct Outputting {
@@ -196,6 +202,9 @@ impl SingleHashAggregateStream {
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
 
         Ok(Self {
             reservation,
@@ -208,6 +217,8 @@ impl SingleHashAggregateStream {
                 input,
                 hash_table,
                 spill_context,
+                pressure,
+                last_spill_request_id: 0,
             }),
         })
     }
@@ -296,6 +307,29 @@ impl SingleHashAggregateStream {
 }
 
 impl Aggregating {
+    /// Spill the current aggregate state when directed by memory pressure.
+    fn spill_state_on_pressure(
+        reservation: &MemoryReservation,
+        hash_table: &mut AggregateHashTable<SingleMarker>,
+        spill_context: &mut Option<Box<AggregateSpill>>,
+    ) -> Result<()> {
+        let Some(spill_context) = spill_context.as_mut() else {
+            return Ok(());
+        };
+        if hash_table.building_group_count() == 0 {
+            return Ok(());
+        }
+        let result = hash_table
+            .take_state_batch()
+            .and_then(|batch| spill_context.sort_and_spill(batch));
+        reservation
+            .try_resize(hash_table.memory_size())
+            .map_err(|e| {
+                e.context("Decreasing allocation after spilling should succeed")
+            })?;
+        result
+    }
+
     /// Reserve memory for the current aggregate table.
     fn reservation_size(&self) -> usize {
         let table_size = self.hash_table.memory_size();
@@ -335,7 +369,68 @@ impl Aggregating {
         debug_assert!(self.hash_table.is_building());
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
 
-        while let Some(batch) = self.input.next().await.transpose()? {
+        // Handle a pressure target that was already active at subscription time.
+        if let Some(subscription) = self.pressure.as_ref() {
+            let request = subscription.snapshot();
+            if request.spill_target_bytes > 0
+                && request.request_id != self.last_spill_request_id
+            {
+                Self::spill_state_on_pressure(
+                    reservation,
+                    &mut self.hash_table,
+                    &mut self.spill_context,
+                )?;
+                self.last_spill_request_id = request.request_id;
+            }
+        }
+
+        loop {
+            let next = if let Some(subscription) = self.pressure.as_mut() {
+                let mut handled_pressure = false;
+                let mut pressure_closed = false;
+                let item = tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                let request = subscription.snapshot();
+                                if request.spill_target_bytes > 0
+                                    && request.request_id
+                                        != self.last_spill_request_id
+                                {
+                                    Self::spill_state_on_pressure(
+                                        reservation,
+                                        &mut self.hash_table,
+                                        &mut self.spill_context,
+                                    )?;
+                                    self.last_spill_request_id = request.request_id;
+                                }
+                                handled_pressure = true;
+                                None
+                            }
+                            Err(_) => {
+                                pressure_closed = true;
+                                None
+                            }
+                        }
+                    }
+                    batch = self.input.next() => batch,
+                };
+                if handled_pressure {
+                    continue;
+                }
+                if pressure_closed {
+                    self.pressure = None;
+                    continue;
+                }
+                item
+            } else {
+                self.input.next().await
+            };
+            let Some(batch) = next else {
+                break;
+            };
+            let batch = batch?;
             let _timer = elapsed_compute.timer();
             self.hash_table.aggregate_batch(&batch)?;
 
@@ -449,5 +544,109 @@ impl Outputting {
             timer.done();
             emitter.emit(batch).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::aggregates::PhysicalGroupBy;
+    use crate::execution_plan::ExecutionPlan;
+    use crate::test::exec::BarrierExec;
+    use arrow::array::{ArrayRef, AsArray, Int64Array};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::memory_pool::{MemoryPool, PressureAwareMemoryPool};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::col;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn single_hash_spills_on_pressure_while_input_pending() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let groups: ArrayRef = Arc::new(Int64Array::from_iter_values(0..2048));
+        let values: ArrayRef =
+            Arc::new(Int64Array::from_iter_values((0..2048).map(|v| v * 2)));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::clone(&groups), Arc::clone(&values)],
+        )?;
+        let input = Arc::new(
+            BarrierExec::new(vec![vec![batch]], Arc::clone(&schema))
+                .without_start_barrier()
+                .with_finish_barrier()
+                .with_log(false),
+        );
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("g", &schema)?, "g".into())]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("sum")
+                    .build()?,
+            )],
+            vec![None],
+            input.clone(),
+            Arc::clone(&schema),
+        )?;
+
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(128))
+                .with_runtime(runtime),
+        );
+        let mut stream =
+            SingleHashAggregateStream::new(&aggregate, &context, 0)?.into_stream();
+
+        let poll = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+        assert!(poll.is_err(), "stream should still wait for more input");
+        assert!(
+            aggregate.metrics().unwrap().spill_count().unwrap() > 0,
+            "pressure should spill while input is pending"
+        );
+
+        input.wait_finish().await;
+        let output = crate::common::collect(stream).await?;
+        let mut actual = BTreeMap::new();
+        for batch in output {
+            let g = batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .copied();
+            let sum = batch
+                .column(1)
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .copied();
+            for (g, sum) in g.zip(sum) {
+                actual.insert(g, sum);
+            }
+        }
+        assert_eq!(actual.len(), 2048);
+        for (g, sum) in actual {
+            assert_eq!(sum, g * 2);
+        }
+        Ok(())
     }
 }

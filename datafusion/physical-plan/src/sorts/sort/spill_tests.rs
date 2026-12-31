@@ -3,11 +3,15 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::{
-    ExternalSorter, get_reserved_bytes_for_record_batch, sort_batch, sort_batch_chunked,
+    ExternalSorter, SortExec, get_reserved_bytes_for_record_batch, sort_batch,
+    sort_batch_chunked,
 };
+use crate::ExecutionPlan;
+use crate::collect;
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
+use crate::test::TestMemoryExec;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, Int8Array, Int64Array, StringArray,
     StringViewArray,
@@ -17,9 +21,12 @@ use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
 use datafusion_common::{DataFusionError, Result};
+use datafusion_execution::TaskContext;
+use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+    PressureAwareMemoryPool,
 };
 use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_physical_expr::expressions::Column;
@@ -274,6 +281,115 @@ async fn test_spill_preserves_merge_workspace_after_limit_decreases() -> Result<
 async fn test_spill_preserves_merge_workspace_after_limit_decreases_multithreaded()
 -> Result<()> {
     check_spill_preserves_merge_workspace_after_limit_decreases().await
+}
+
+#[tokio::test]
+async fn test_pressure_spill_target_spills_only_prefix() -> Result<()> {
+    let fixture = fixture()?;
+    let batches = fixture.batches[..5].to_vec();
+    let per_batch = batches
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .collect::<Result<Vec<_>>>()?;
+    let total: usize = per_batch.iter().sum();
+    let capacity = MERGE_BYTES + total + 4096;
+    // High watermarks keep this direct spill_to_target call from being driven by
+    // the pool's own pressure state.
+    let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+        capacity, capacity, 0,
+    ));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        fixture.parent.schema(),
+        fixture.ordering.clone(),
+        128,
+        MERGE_BYTES,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert_eq!(sorter.used(), total);
+    assert!(!sorter.spilled_before());
+
+    let target = per_batch[0] + per_batch[1];
+    sorter.spill_to_target(target).await?;
+    assert!(sorter.spilled_before());
+    assert_eq!(sorter.used(), total - target);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let actual = concat_batches(&fixture.parent.schema(), &output)?;
+    let expected = sort_batch(
+        &concat_batches(&fixture.parent.schema(), &batches)?,
+        &fixture.ordering,
+        None,
+    )?;
+    assert_eq!(actual, expected);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sort reservations must be released");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sort_exec_spills_on_pressure_while_consuming_input() -> Result<()> {
+    let fixture = fixture()?;
+    let batches = fixture.batches[..3].to_vec();
+    // Large enough for merge workspace while sorting each spilled batch.
+    let capacity = 8 * 1024 * 1024;
+    // Any reservation above zero triggers pressure, so the sorter must react to
+    // its directed spill target while it is still consuming input.
+    let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(capacity, 1, 0));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_runtime(runtime)
+            .with_session_config(
+                SessionConfig::new()
+                    .with_sort_spill_reservation_bytes(MERGE_BYTES)
+                    .with_sort_in_place_threshold_bytes(0),
+            ),
+    );
+    let input =
+        TestMemoryExec::try_new_exec(&[batches.clone()], fixture.parent.schema(), None)?;
+    let sort = Arc::new(SortExec::new(fixture.ordering.clone(), input));
+
+    let output = collect(Arc::clone(&sort) as _, Arc::clone(&context)).await?;
+    let actual = concat_batches(&fixture.parent.schema(), &output)?;
+    let expected = sort_batch(
+        &concat_batches(&fixture.parent.schema(), &batches)?,
+        &fixture.ordering,
+        None,
+    )?;
+    assert_eq!(actual, expected);
+    let spill_count = sort
+        .metrics()
+        .expect("sort metrics")
+        .spill_count()
+        .expect("spill count metric");
+    assert!(spill_count > 0, "pressure should have triggered a spill");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sort reservations must be released");
+    Ok(())
 }
 
 #[tokio::test]

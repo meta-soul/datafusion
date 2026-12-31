@@ -61,7 +61,9 @@ use datafusion_common::{
     Statistics, arrow_err, assert_eq_or_internal_err, internal_datafusion_err,
     internal_err, project_schema, unwrap_or_internal_err,
 };
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{SpillFile, TaskContext};
 use datafusion_expr::JoinType;
 use datafusion_physical_expr::PhysicalExpr;
@@ -690,12 +692,6 @@ impl ExecutionPlan for NestedLoopJoinExec {
 
         let right_partition_count = self.right().output_partitioning().partition_count();
 
-        // Always try to buffer all left data in memory via OnceFut. If it does not fit, the load
-        // spills the left side during the same pass and the stream runs in memory-limited mode.
-        let load_reservation =
-            MemoryConsumer::new(format!("NestedLoopJoinLoad[{partition}]"))
-                .register(context.memory_pool());
-
         // Determine if memory-limited mode is possible.
         // Conditions:
         // 1. Disk manager supports temp files (needed for spilling).
@@ -727,6 +723,16 @@ impl ExecutionPlan for NestedLoopJoinExec {
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled()
             && !coordinated_fallback_disabled;
 
+        // Always try to buffer all left data in memory via OnceFut. If it does not fit, the load
+        // spills the left side during the same pass and the stream runs in memory-limited mode.
+        let load_reservation =
+            MemoryConsumer::new(format!("NestedLoopJoinLoad[{partition}]"))
+                .with_can_spill(can_spill)
+                .register(context.memory_pool());
+        let load_pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(load_reservation.consumer());
+
         let build_side_data = self.build_side_data.try_once(|| {
             let stream = self.left.execute(0, Arc::clone(&context))?;
             // Built here rather than on demand: by the time the load hits the memory limit the
@@ -749,6 +755,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                 right_partition_count,
                 left_spill_manager,
                 Arc::clone(&self.left_chunk_barrier),
+                load_pressure,
             ))
         })?;
 
@@ -1189,12 +1196,108 @@ async fn collect_left_input(
     probe_threads_count: usize,
     spill_manager: Option<SpillManager>,
     left_chunk_barrier: Arc<LeftChunkBarrier>,
+    mut pressure: Option<PressureSubscription>,
 ) -> Result<LeftLoad> {
     let schema = stream.schema();
     let metrics = join_metrics;
     let mut batches: Vec<RecordBatch> = Vec::new();
+    let mut last_spill_request_id = 0u64;
 
-    while let Some(batch) = stream.next().await {
+    let initial_request = pressure.as_ref().map(|pressure| pressure.snapshot());
+    if let Some(request) = initial_request
+        && request.spill_target_bytes > 0
+        && request.request_id != last_spill_request_id
+    {
+        if !batches.is_empty()
+            && let Some(spill_manager) = spill_manager.clone()
+        {
+            let spilled = spill_left_input(
+                spill_manager,
+                batches,
+                None,
+                stream,
+                metrics,
+                &reservation,
+            )
+            .await?;
+            return Ok(left_load_from_spill(
+                spilled,
+                schema,
+                with_visited_left_side,
+                probe_threads_count,
+                reservation,
+                &left_chunk_barrier,
+            ));
+        }
+        last_spill_request_id = request.request_id;
+    }
+
+    loop {
+        // Handle a pressure target that is already visible even if the input
+        // stream is not ready.
+        if let Some(subscription) = pressure.as_ref() {
+            let request = subscription.snapshot();
+            if request.spill_target_bytes > 0
+                && request.request_id != last_spill_request_id
+            {
+                if !batches.is_empty()
+                    && let Some(spill_manager) = spill_manager.clone()
+                {
+                    let spilled = spill_left_input(
+                        spill_manager,
+                        batches,
+                        None,
+                        stream,
+                        metrics,
+                        &reservation,
+                    )
+                    .await?;
+                    return Ok(left_load_from_spill(
+                        spilled,
+                        schema,
+                        with_visited_left_side,
+                        probe_threads_count,
+                        reservation,
+                        &left_chunk_barrier,
+                    ));
+                }
+                last_spill_request_id = request.request_id;
+            }
+        }
+
+        let next = if let Some(subscription) = pressure.as_mut() {
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = tokio::select! {
+                biased;
+                changed = subscription.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            handled_pressure = true;
+                            None
+                        }
+                        Err(_) => {
+                            pressure_closed = true;
+                            None
+                        }
+                    }
+                }
+                batch = stream.next() => batch,
+            };
+            if handled_pressure {
+                continue;
+            }
+            if pressure_closed {
+                pressure = None;
+                continue;
+            }
+            item
+        } else {
+            stream.next().await
+        };
+        let Some(batch) = next else {
+            break;
+        };
         let batch = batch?;
         let build_timer = metrics.build_time.timer();
         let batch_size = batch.get_array_memory_size();
@@ -4276,6 +4379,7 @@ pub(crate) mod tests {
     use datafusion_execution::disk_manager::{
         DiskManager, DiskManagerBuilder, DiskManagerMode,
     };
+    use datafusion_execution::memory_pool::PressureAwareMemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_execution::spill_file::{SpillFile, SpillWriter, TempFileFactory};
     use datafusion_expr::Operator;
@@ -4786,6 +4890,7 @@ pub(crate) mod tests {
                     1,
                     None,
                     Arc::new(LeftChunkBarrier::new(1)),
+                    None,
                 )),
                 right_stream,
                 SpillState::Disabled,
@@ -5569,6 +5674,45 @@ pub(crate) mod tests {
             .with_runtime(runtime)
             .with_session_config(cfg);
         Ok(Arc::new(task_ctx))
+    }
+
+    #[tokio::test]
+    async fn nlj_spills_left_input_on_soft_pressure() -> Result<()> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+                8 * 1024 * 1024,
+                1,
+                0,
+            )))
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let (columns, batches, metrics) = join_collect(
+            build_left_table(),
+            build_right_table(),
+            &JoinType::Inner,
+            Some(prepare_join_filter()),
+            task_ctx,
+        )
+        .await?;
+        assert!(
+            metrics.spill_count().unwrap_or(0) > 0,
+            "soft pressure should spill the left input"
+        );
+
+        let (expected_columns, expected, _) = join_collect(
+            build_left_table(),
+            build_right_table(),
+            &JoinType::Inner,
+            Some(prepare_join_filter()),
+            Arc::new(TaskContext::default()),
+        )
+        .await?;
+        assert_eq!(columns, expected_columns);
+        assert_eq!(
+            batches_to_sort_string(&batches),
+            batches_to_sort_string(&expected)
+        );
+        Ok(())
     }
 
     #[tokio::test]

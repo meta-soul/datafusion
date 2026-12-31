@@ -3,10 +3,12 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::memory_pool::{
-    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, human_readable_size,
+    MemoryConsumer, MemoryLimit, MemoryOwner, MemoryPool, MemoryReservation,
+    PressureSnapshot, PressureSubscription, human_readable_size,
 };
 use datafusion_common::HashMap;
 use datafusion_common::{DataFusionError, Result, resources_datafusion_err};
+use futures::future::BoxFuture;
 use log::debug;
 use parking_lot::{Mutex, RwLock};
 use std::fmt::{Display, Formatter};
@@ -613,6 +615,36 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
 
     fn memory_limit(&self) -> MemoryLimit {
         self.inner.memory_limit()
+    }
+
+    fn pressure_snapshot(&self) -> Option<PressureSnapshot> {
+        self.inner.pressure_snapshot()
+    }
+
+    fn subscribe_pressure_for(
+        &self,
+        consumer: &MemoryConsumer,
+    ) -> Option<PressureSubscription> {
+        self.inner.subscribe_pressure_for(consumer)
+    }
+
+    fn set_owner_quota(&self, owner: &MemoryOwner, quota: Option<usize>) -> Result<()> {
+        self.inner.set_owner_quota(owner, quota)
+    }
+
+    fn wait_for_pressure_below(
+        &self,
+        target_used: usize,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        self.inner.wait_for_pressure_below(target_used)
+    }
+
+    fn cancel_owner(&self, owner: &MemoryOwner) {
+        self.inner.cancel_owner(owner);
+    }
+
+    fn is_owner_cancelled(&self, owner: &MemoryOwner) -> bool {
+        self.inner.is_owner_cancelled(owner)
     }
 }
 

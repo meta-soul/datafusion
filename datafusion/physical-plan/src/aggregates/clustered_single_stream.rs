@@ -12,7 +12,9 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use futures::stream::{Stream, StreamExt};
 
 use super::aggregate_hash_table::{ClusteredAggregateTable, SingleMarker};
@@ -95,6 +97,10 @@ pub(crate) struct ClusteredSingleAggregateStream {
     baseline_metrics: BaselineMetrics,
     batch_size: usize,
     state: Option<ClusteredSingleAggregateState>,
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 /// See comments at `poll_next()` for details.
@@ -195,6 +201,9 @@ impl ClusteredSingleAggregateStream {
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
 
         Ok(Self {
             schema,
@@ -206,6 +215,8 @@ impl ClusteredSingleAggregateStream {
                 table,
                 spill_context,
             }),
+            pressure,
+            last_spill_request_id: 0,
         })
     }
 
@@ -691,6 +702,59 @@ impl Stream for ClusteredSingleAggregateStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
+            // The stream is synchronous. Check for a directed spill request on
+            // each poll; hard-limit allocation failures remain the fallback
+            // when the stream is not polled while pressure is active.
+            let pressure_request = self.pressure.as_ref().and_then(|pressure| {
+                let request = pressure.snapshot();
+                (request.spill_target_bytes > 0
+                    && request.request_id != self.last_spill_request_id)
+                    .then_some(request.request_id)
+            });
+            if let Some(request_id) = pressure_request
+                && matches!(
+                    self.state.as_ref(),
+                    Some(ClusteredSingleAggregateState::ReadingInput { .. })
+                )
+            {
+                let cur_state = self
+                    .state
+                    .take()
+                    .expect("ClusteredSingleAggregateStream state should not be None");
+                let ClusteredSingleAggregateState::ReadingInput {
+                    table,
+                    spill_context,
+                } = cur_state
+                else {
+                    unreachable!("checked ReadingInput above")
+                };
+                self.last_spill_request_id = request_id;
+                self.state = match spill_context {
+                    Some(spill_context) if !table.is_empty() => {
+                        Some(ClusteredSingleAggregateState::Spilling {
+                            table,
+                            spill_context,
+                        })
+                    }
+                    Some(spill_context) => {
+                        Some(ClusteredSingleAggregateState::ReadingInput {
+                            table,
+                            spill_context: Some(spill_context),
+                        })
+                    }
+                    None => Some(ClusteredSingleAggregateState::ReadingInput {
+                        table,
+                        spill_context: None,
+                    }),
+                };
+                if matches!(
+                    self.state.as_ref(),
+                    Some(ClusteredSingleAggregateState::Spilling { .. })
+                ) {
+                    continue;
+                }
+            }
+
             let cur_state = self
                 .state
                 .take()
@@ -773,7 +837,8 @@ mod tests {
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryPool, PeakRecordingPool,
+        GreedyMemoryPool, MemoryPool, PeakRecordingPool, PressureAwareMemoryPool,
+        UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::sum::sum_udaf;
@@ -836,6 +901,22 @@ mod tests {
                     .build_arc()?,
             );
         collect(Arc::new(aggregate), Arc::new(context)).await
+    }
+
+    #[tokio::test]
+    async fn spills_on_soft_pressure() -> Result<()> {
+        let expected = run(Arc::new(UnboundedMemoryPool::default())).await?;
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let actual = run(pool).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        Ok(())
     }
 
     /// One byte below the unlimited peak, the completed groups cannot be
