@@ -15,7 +15,9 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::{
     DataFusionError, Result, assert_ne_or_internal_err, internal_datafusion_err,
 };
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
@@ -158,6 +160,12 @@ pub(crate) struct PartialHashAggregateStream {
 
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: Option<AggregateHashTable<PartialMarker>>,
+
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 /// Hash aggregation is implemented in two stages: partial and final. This
@@ -187,6 +195,12 @@ pub(crate) struct FinalHashAggregateStream {
     hash_table: Option<AggregateHashTable<FinalMarker>>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
+
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 #[derive(PartialEq)]
@@ -254,10 +268,14 @@ impl PartialHashAggregateStream {
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
+                .with_pressure_reclaimable(true)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
 
         Ok(Self {
             schema,
@@ -270,6 +288,8 @@ impl PartialHashAggregateStream {
             skip_aggregation_probe,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             hash_table: Some(hash_table),
+            pressure,
+            last_spill_request_id: 0,
         })
     }
 
@@ -292,35 +312,124 @@ impl PartialHashAggregateStream {
             debug_assert!(hash_table.is_building());
             let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
+            let mut pressure = self.pressure.take();
+            let input_schema = self.input.schema();
+            let mut input = std::mem::replace(
+                &mut self.input,
+                Box::pin(EmptyRecordBatchStream::new(input_schema)),
+            );
+
             let mut last_state = HandleInputResult::ProcessNext;
-            while let Some(batch) = self.input.next().await.transpose()? {
-                let timer = elapsed_compute.timer();
-                last_state = self.handle_input_batch(&batch, &mut hash_table)?;
-
-                match last_state {
-                    HandleInputResult::ProcessNext => {}
-                    HandleInputResult::ReachedLimit
-                    | HandleInputResult::SwitchToSkipAggregation => {
-                        break;
-                    }
-                    HandleInputResult::OOM => {
-                        let materialized_group_states = hash_table.take_state_batch()?.ok_or_else(|| {
-                            internal_datafusion_err!(
-                                "Partial hash aggregate ran out of memory with no aggregated groups"
+            let consume_result: Result<()> = async {
+                // Handle a pressure target that was already active at
+                // subscription time.
+                if let Some(subscription) = pressure.as_ref() {
+                    let request = subscription.snapshot();
+                    if request.spill_target_bytes > 0
+                        && request.request_id != self.last_spill_request_id
+                    {
+                        if let Some(materialized_group_states) =
+                            hash_table.take_state_batch()?
+                        {
+                            self.early_emit_count.add(1);
+                            self.emit_on_memory_pressure(
+                                materialized_group_states,
+                                &mut emitter,
+                                hash_table.memory_size(),
                             )
-                        })?;
-
-                        self.early_emit_count.add(1);
-                        timer.done();
-                        self.emit_on_memory_pressure(
-                            materialized_group_states,
-                            &mut emitter,
-                            hash_table.memory_size(),
-                        )
-                        .await?;
+                            .await?;
+                        }
+                        self.last_spill_request_id = request.request_id;
                     }
                 }
+
+                loop {
+                    let next = if let Some(subscription) = pressure.as_mut() {
+                        let mut handled_pressure = false;
+                        let mut pressure_closed = false;
+                        let item = tokio::select! {
+                            biased;
+                            changed = subscription.changed() => {
+                                match changed {
+                                    Ok(()) => {
+                                        let request = subscription.snapshot();
+                                        if request.spill_target_bytes > 0
+                                            && request.request_id
+                                                != self.last_spill_request_id
+                                        {
+                                            if let Some(materialized_group_states) =
+                                                hash_table.take_state_batch()?
+                                            {
+                                                self.early_emit_count.add(1);
+                                                self.emit_on_memory_pressure(
+                                                    materialized_group_states,
+                                                    &mut emitter,
+                                                    hash_table.memory_size(),
+                                                )
+                                                .await?;
+                                            }
+                                            self.last_spill_request_id =
+                                                request.request_id;
+                                        }
+                                        handled_pressure = true;
+                                        None
+                                    }
+                                    Err(_) => {
+                                        pressure_closed = true;
+                                        None
+                                    }
+                                }
+                            }
+                            batch = input.next() => batch,
+                        };
+                        if handled_pressure {
+                            continue;
+                        }
+                        if pressure_closed {
+                            pressure = None;
+                            continue;
+                        }
+                        item
+                    } else {
+                        input.next().await
+                    };
+                    let Some(batch) = next else {
+                        break;
+                    };
+                    let batch = batch?;
+                    let timer = elapsed_compute.timer();
+                    last_state = self.handle_input_batch(&batch, &mut hash_table)?;
+
+                    match last_state {
+                        HandleInputResult::ProcessNext => {}
+                        HandleInputResult::ReachedLimit
+                        | HandleInputResult::SwitchToSkipAggregation => {
+                            break;
+                        }
+                        HandleInputResult::OOM => {
+                            let materialized_group_states = hash_table.take_state_batch()?.ok_or_else(|| {
+                                internal_datafusion_err!(
+                                    "Partial hash aggregate ran out of memory with no aggregated groups"
+                                )
+                            })?;
+
+                            self.early_emit_count.add(1);
+                            timer.done();
+                            self.emit_on_memory_pressure(
+                                materialized_group_states,
+                                &mut emitter,
+                                hash_table.memory_size(),
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                Ok(())
             }
+            .await;
+            self.input = input;
+            self.pressure = pressure;
+            consume_result?;
 
             let timer = elapsed_compute.timer();
 
@@ -581,10 +690,18 @@ impl FinalHashAggregateStream {
         let reservation =
             MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
+                .with_pressure_reclaimable(can_spill)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
+        let pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         Ok(Self {
             schema,
@@ -594,6 +711,8 @@ impl FinalHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             hash_table: Some(hash_table),
             spill_context,
+            pressure,
+            last_spill_request_id: 0,
         })
     }
 
@@ -667,6 +786,32 @@ impl FinalHashAggregateStream {
         }
     }
 
+    /// Spill the current aggregate state when directed by memory pressure.
+    ///
+    /// Keeps the existing reservation until the state has been sorted and
+    /// written, then shrinks it to the remaining table size.
+    fn spill_state_on_pressure(
+        reservation: &MemoryReservation,
+        hash_table: &mut AggregateHashTable<FinalMarker>,
+        spill_context: &mut Option<Box<AggregateSpill>>,
+    ) -> Result<()> {
+        let Some(spill_context) = spill_context.as_mut() else {
+            return Ok(());
+        };
+        if hash_table.building_group_count() == 0 {
+            return Ok(());
+        }
+        let result = hash_table
+            .take_state_batch()
+            .and_then(|batch| spill_context.sort_and_spill(batch));
+        reservation
+            .try_resize(hash_table.memory_size())
+            .map_err(|e| {
+                e.context("Decreasing allocation after spilling should succeed")
+            })?;
+        result
+    }
+
     /// Read input stream, if no memory, then spill and continue reading - aggregate partial state batches into the hash table.
     ///
     /// Spilling: The table cannot reserve enough memory.
@@ -677,74 +822,141 @@ impl FinalHashAggregateStream {
         spill_context: &mut Option<Box<AggregateSpill>>,
     ) -> Result<()> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-
-        while let Some(batch) = self.input.next().await.transpose()? {
-            let _timer = elapsed_compute.timer();
-            hash_table.aggregate_batch(&batch)?;
-
-            // Soft group limits are usually small and rarely coincide with
-            // spilling. Once spilling has occurred, skip this optimization to
-            // make the internal logic simpler.
-            let spilled = spill_context
-                .as_ref()
-                .is_some_and(|context| context.has_spills());
-            if self.hit_soft_group_limit(hash_table) && !spilled {
-                break;
-            }
-
-            // Check memory reservation, and potentially spill.
-            let resize_result =
-                self.reservation
-                    .try_resize(Self::reservation_size_for_table(
+        let mut pressure = self.pressure.take();
+        let result: Result<()> = async {
+            // Handle a pressure target that was already active at subscription
+            // time.
+            if let Some(subscription) = pressure.as_ref() {
+                let request = subscription.snapshot();
+                if request.spill_target_bytes > 0
+                    && request.request_id != self.last_spill_request_id
+                {
+                    Self::spill_state_on_pressure(
+                        &self.reservation,
                         hash_table,
-                        spill_context.as_deref(),
-                    ));
-
-            match resize_result {
-                Ok(()) => {}
-
-                // The table cannot reserve enough memory.
-                // Move all current states into one fully group-key-sorted spill run.
-                Err(e @ DataFusionError::ResourcesExhausted(_)) => {
-                    // OOM and don't support spilling from configuration
-                    let spill_context = spill_context.as_mut().ok_or_else(|| e.context(
-                        "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
-                    ))?;
-
-                    // Sanity check: impossible to OOM when there is no group aggregated.
-                    assert_ne_or_internal_err!(
-                        hash_table.building_group_count(),
-                        0,
-                        "Final hash aggregate ran out of memory with no aggregated groups"
-                    );
-
-                    // Sorts and spills one complete in-memory state run
-
-                    // Go to the next state to perform spilling the aggregated
-                    // groups so far.
-                    let result = hash_table
-                        .take_state_batch()
-                        .and_then(|batch| spill_context.sort_and_spill(batch));
-
-                    // Spilling shrinks the aggregate table and releases its accumulated
-                    // memory. Update the reservation accordingly.
-                    self.reservation
-                        .try_resize(hash_table.memory_size())
-                        .map_err(|e| {
-                            e.context(
-                                "Decreasing allocation after spilling should succeed",
-                            )
-                        })?;
-
-                    result?;
-
-                    // One sorted run was written; resume reading the original input.
+                        spill_context,
+                    )?;
+                    self.last_spill_request_id = request.request_id;
                 }
-                Err(e) => return Err(e),
             }
-        }
 
-        Ok(())
+            loop {
+                let next = if let Some(subscription) = pressure.as_mut() {
+                    let mut handled_pressure = false;
+                    let mut pressure_closed = false;
+                    let item = tokio::select! {
+                        biased;
+                        changed = subscription.changed() => {
+                            match changed {
+                                Ok(()) => {
+                                    let request = subscription.snapshot();
+                                    if request.spill_target_bytes > 0
+                                        && request.request_id
+                                            != self.last_spill_request_id
+                                    {
+                                        Self::spill_state_on_pressure(
+                                            &self.reservation,
+                                            hash_table,
+                                            spill_context,
+                                        )?;
+                                        self.last_spill_request_id = request.request_id;
+                                    }
+                                    handled_pressure = true;
+                                    None
+                                }
+                                Err(_) => {
+                                    pressure_closed = true;
+                                    None
+                                }
+                            }
+                        }
+                        batch = self.input.next() => batch,
+                    };
+                    if handled_pressure {
+                        continue;
+                    }
+                    if pressure_closed {
+                        pressure = None;
+                        continue;
+                    }
+                    item
+                } else {
+                    self.input.next().await
+                };
+                let Some(batch) = next else {
+                    break;
+                };
+                let batch = batch?;
+                let _timer = elapsed_compute.timer();
+                hash_table.aggregate_batch(&batch)?;
+
+                // Soft group limits are usually small and rarely coincide with
+                // spilling. Once spilling has occurred, skip this optimization to
+                // make the internal logic simpler.
+                let spilled = spill_context
+                    .as_ref()
+                    .is_some_and(|context| context.has_spills());
+                if self.hit_soft_group_limit(hash_table) && !spilled {
+                    break;
+                }
+
+                // Check memory reservation, and potentially spill.
+                let resize_result =
+                    self.reservation
+                        .try_resize(Self::reservation_size_for_table(
+                            hash_table,
+                            spill_context.as_deref(),
+                        ));
+
+                match resize_result {
+                    Ok(()) => {}
+
+                    // The table cannot reserve enough memory.
+                    // Move all current states into one fully group-key-sorted spill run.
+                    Err(e @ DataFusionError::ResourcesExhausted(_)) => {
+                        // OOM and don't support spilling from configuration
+                        let spill_context = spill_context.as_mut().ok_or_else(|| e.context(
+                            "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
+                        ))?;
+
+                        // Sanity check: impossible to OOM when there is no group aggregated.
+                        assert_ne_or_internal_err!(
+                            hash_table.building_group_count(),
+                            0,
+                            "Final hash aggregate ran out of memory with no aggregated groups"
+                        );
+
+                        // Sorts and spills one complete in-memory state run
+
+                        // Go to the next state to perform spilling the aggregated
+                        // groups so far.
+                        let result = hash_table
+                            .take_state_batch()
+                            .and_then(|batch| spill_context.sort_and_spill(batch));
+
+                        // Spilling shrinks the aggregate table and releases its accumulated
+                        // memory. Update the reservation accordingly.
+                        self.reservation
+                            .try_resize(hash_table.memory_size())
+                            .map_err(|e| {
+                                e.context(
+                                    "Decreasing allocation after spilling should succeed",
+                                )
+                            })?;
+
+                        result?;
+
+                        // One sorted run was written; resume reading the original input.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+        self.pressure = pressure;
+        result
     }
 
     /// Produce output from spills
@@ -881,11 +1093,11 @@ mod tests {
     use crate::test::exec::BarrierExec;
 
     use arrow::array::{ArrayRef, AsArray, Int32Array, Int64Array, StringViewArray};
-    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema};
     use datafusion_common::Result;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, PressureAwareMemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
@@ -894,7 +1106,7 @@ mod tests {
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
     use futures::channel::mpsc;
-    use futures::{FutureExt, StreamExt};
+    use futures::{FutureExt, StreamExt, TryStreamExt};
     use std::collections::BTreeMap;
 
     #[tokio::test]
@@ -1206,6 +1418,21 @@ mod tests {
         Arc<BarrierExec>,
         Arc<datafusion_execution::runtime_env::RuntimeEnv>,
     )> {
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(memory_limit, 1.0)
+            .build_arc()?;
+        partial_stream_with_runtime(runtime, batch_size, num_groups)
+    }
+
+    fn partial_stream_with_runtime(
+        runtime: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+        batch_size: usize,
+        num_groups: usize,
+    ) -> Result<(
+        SendableRecordBatchStream,
+        Arc<BarrierExec>,
+        Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+    )> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("group_col", DataType::Int32, false),
             Field::new("value_col", DataType::Int64, false),
@@ -1222,10 +1449,6 @@ mod tests {
             ],
         )?;
         let input_partitions = vec![vec![batch]];
-
-        let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(memory_limit, 1.0)
-            .build_arc()?;
 
         let mut task_ctx = TaskContext::default().with_runtime(Arc::clone(&runtime));
         let session_config = task_ctx
@@ -1315,6 +1538,142 @@ mod tests {
             total_rows += batch?.num_rows();
         }
         assert_eq!(total_rows, num_groups);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_hash_stream_emits_early_on_pressure() -> Result<()> {
+        let batch_size = 1024;
+        let num_groups = 4 * batch_size;
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let (mut stream, input, _runtime) =
+            partial_stream_with_runtime(runtime, batch_size, num_groups)?;
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("pressure should trigger early emit")
+            .expect("stream ended early")?;
+        assert_eq!(first.num_rows(), batch_size);
+
+        input.wait_finish().await;
+        let mut total_rows = first.num_rows();
+        while let Some(batch) = stream.next().await {
+            total_rows += batch?.num_rows();
+        }
+        assert_eq!(total_rows, num_groups);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_final_hash_stream_spills_on_pressure_while_input_pending() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("s", DataType::Int64, false),
+        ]));
+        let groups = PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".into())]);
+        let expressions = vec![Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("s", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("sum")
+                .build()?,
+        )];
+        let empty = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            groups.clone(),
+            expressions.clone(),
+            vec![None],
+            empty,
+            Arc::clone(&schema),
+        )?;
+        let partial_schema = partial.schema();
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&partial_schema), None)?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            groups.as_final(),
+            expressions,
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(128))
+                .with_runtime(runtime),
+        );
+        let (sender, receiver) = mpsc::unbounded();
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&partial_schema),
+            receiver,
+        ));
+        let mut stream = FinalHashAggregateStream::new_with_input(
+            &aggregate,
+            &context,
+            0,
+            input_stream,
+        )?
+        .into_stream();
+
+        let make_batch = |start: i64| -> Result<RecordBatch> {
+            let a = Int64Array::from_iter_values(start..start + 128);
+            let s = Int64Array::from_iter_values((start..start + 128).map(|x| x * 2));
+            Ok(RecordBatch::try_new(
+                Arc::clone(&partial_schema),
+                vec![Arc::new(a), Arc::new(s)],
+            )?)
+        };
+
+        sender.unbounded_send(Ok(make_batch(0)?)).unwrap();
+        let poll = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+        assert!(poll.is_err(), "stream should still wait for more input");
+        assert!(
+            aggregate.metrics().unwrap().spill_count().unwrap() > 0,
+            "pressure should spill while input is pending"
+        );
+
+        sender.unbounded_send(Ok(make_batch(128)?)).unwrap();
+        sender.close_channel();
+        let output: Vec<RecordBatch> = stream.try_collect().await?;
+        let mut actual = BTreeMap::new();
+        for batch in output {
+            let a = batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .copied();
+            let s = batch
+                .column(1)
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .copied();
+            for (a, s) in a.zip(s) {
+                actual.insert(a, s);
+            }
+        }
+        assert_eq!(actual.len(), 256);
+        for (a, s) in actual {
+            assert_eq!(s, a * 2);
+        }
         Ok(())
     }
 

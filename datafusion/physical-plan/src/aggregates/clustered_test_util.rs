@@ -196,6 +196,15 @@ pub(super) async fn collect_under_limit(
     Ok(output)
 }
 
+/// Runs `plan` with the given memory pool.
+pub(super) async fn collect_with_pool(
+    plan: &AggregateExec,
+    pool: Arc<dyn MemoryPool>,
+) -> Result<Vec<RecordBatch>> {
+    let (output, _) = collect_with_held_memory(plan, pool).await?;
+    Ok(output)
+}
+
 /// Returns the memory `plan` holds when handing off output without a limit.
 pub(super) async fn held_memory(plan: &AggregateExec) -> Result<usize> {
     let (_, held) =

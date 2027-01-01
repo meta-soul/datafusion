@@ -10,7 +10,11 @@ use std::sync::Arc;
 use datafusion_common::{Result, resources_err};
 use parking_lot::Mutex;
 
-use super::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
+use super::{
+    MemoryConsumer, MemoryLimit, MemoryOwner, MemoryPool, MemoryReservation,
+    PressureSnapshot, PressureSubscription,
+};
+use futures::future::BoxFuture;
 
 /// Shares reserved merge workspace across child reservations and temporary loans.
 ///
@@ -184,6 +188,14 @@ impl MergeMemoryPool {
         state.reservation.resize(state.used);
     }
 
+    /// Subscribe to directed pressure for the parent consumer charged by this
+    /// pool.
+    pub fn pressure_subscription(&self) -> Option<PressureSubscription> {
+        let state = self.state.lock();
+        self.parent
+            .subscribe_pressure_for(state.reservation.consumer())
+    }
+
     fn release(&self, size: usize) {
         let mut state = self.state.lock();
         state.used = state.used.checked_sub(size).expect("memory underflow");
@@ -237,6 +249,40 @@ impl MemoryPool for MergeMemoryPool {
 
     fn memory_limit(&self) -> MemoryLimit {
         self.parent.memory_limit()
+    }
+
+    fn pressure_snapshot(&self) -> Option<PressureSnapshot> {
+        self.parent.pressure_snapshot()
+    }
+
+    fn subscribe_pressure_for(
+        &self,
+        _consumer: &MemoryConsumer,
+    ) -> Option<PressureSubscription> {
+        // Child consumers are not registered with the parent; all child
+        // reservations share the parent consumer charged by this pool.
+        let state = self.state.lock();
+        self.parent
+            .subscribe_pressure_for(state.reservation.consumer())
+    }
+
+    fn set_owner_quota(&self, owner: &MemoryOwner, quota: Option<usize>) -> Result<()> {
+        self.parent.set_owner_quota(owner, quota)
+    }
+
+    fn wait_for_pressure_below(
+        &self,
+        target_used: usize,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        self.parent.wait_for_pressure_below(target_used)
+    }
+
+    fn cancel_owner(&self, owner: &MemoryOwner) {
+        self.parent.cancel_owner(owner);
+    }
+
+    fn is_owner_cancelled(&self, owner: &MemoryOwner) -> bool {
+        self.parent.is_owner_cancelled(owner)
     }
 }
 
@@ -524,5 +570,26 @@ mod tests {
         drop(pool);
         assert_eq!(parent.reserved(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn subscribe_pressure_for_child_uses_parent_consumer() {
+        use crate::memory_pool::{PressureAwareMemoryPool, PressureLevel};
+
+        let parent: Arc<dyn MemoryPool> = Arc::new(PressureAwareMemoryPool::new(1000));
+        let pool = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&parent),
+            MemoryConsumer::new("merge workspace").with_pressure_reclaimable(true),
+        ));
+        let child = MemoryConsumer::new("merge child")
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let subscription = pool
+            .subscribe_pressure_for(child.consumer())
+            .expect("child subscription should forward to the parent consumer");
+        child.try_grow(900).unwrap();
+        let snapshot = subscription.snapshot();
+        assert_eq!(snapshot.level, PressureLevel::High);
+        assert!(snapshot.spill_target_bytes > 0);
     }
 }

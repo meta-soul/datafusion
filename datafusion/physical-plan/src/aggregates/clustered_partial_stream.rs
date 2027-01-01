@@ -9,7 +9,9 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -112,6 +114,10 @@ enum ExecutionStage {
 struct Aggregating {
     input: SendableRecordBatchStream,
     table: ClusteredAggregateTable<PartialMarker>,
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 struct Outputting {
@@ -161,10 +167,14 @@ impl ClusteredPartialAggregateStream {
                     table.group_clustering(),
                     GroupClustering::Partial(_)
                 ))
+                .with_pressure_reclaimable(true)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
 
         Ok(Self {
             reservation,
@@ -174,7 +184,12 @@ impl ClusteredPartialAggregateStream {
                 baseline_metrics,
                 reduction_factor,
             },
-            stage: ExecutionStage::Aggregating(Aggregating { input, table }),
+            stage: ExecutionStage::Aggregating(Aggregating {
+                input,
+                table,
+                pressure,
+                last_spill_request_id: 0,
+            }),
         })
     }
 
@@ -302,7 +317,92 @@ impl Aggregating {
     ) -> Result<Option<ExecutionStage>> {
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
 
-        while let Some(batch) = self.input.next().await.transpose()? {
+        let initial_request = self.pressure.as_ref().map(|p| p.snapshot());
+        if let Some(request) = initial_request
+            && request.spill_target_bytes > 0
+            && request.request_id != self.last_spill_request_id
+        {
+            let output =
+                if matches!(self.table.group_clustering(), GroupClustering::Full(_)) {
+                    let batch = self.table.take_completed_state_batch()?;
+                    if batch.is_some() {
+                        self.table.shrink_to_fit();
+                    }
+                    batch
+                } else {
+                    self.table.take_state_batch()?
+                };
+            self.last_spill_request_id = request.request_id;
+            if let Some(batch) = output {
+                return Ok(Some(ExecutionStage::Outputting(Outputting {
+                    batch,
+                    resume: Some(self),
+                })));
+            }
+        }
+
+        loop {
+            let mut pressure_output = None;
+            let next = if let Some(subscription) = self.pressure.as_mut() {
+                let mut handled_pressure = false;
+                let mut pressure_closed = false;
+                let item = tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                let request = subscription.snapshot();
+                                if request.spill_target_bytes > 0
+                                    && request.request_id
+                                        != self.last_spill_request_id
+                                {
+                                    pressure_output = if matches!(
+                                        self.table.group_clustering(),
+                                        GroupClustering::Full(_)
+                                    ) {
+                                        let batch =
+                                            self.table.take_completed_state_batch()?;
+                                        if batch.is_some() {
+                                            self.table.shrink_to_fit();
+                                        }
+                                        batch
+                                    } else {
+                                        self.table.take_state_batch()?
+                                    };
+                                    self.last_spill_request_id = request.request_id;
+                                }
+                                handled_pressure = true;
+                                None
+                            }
+                            Err(_) => {
+                                pressure_closed = true;
+                                None
+                            }
+                        }
+                    }
+                    batch = self.input.next() => batch,
+                };
+                if handled_pressure {
+                    if let Some(batch) = pressure_output {
+                        return Ok(Some(ExecutionStage::Outputting(Outputting {
+                            batch,
+                            resume: Some(self),
+                        })));
+                    }
+                    continue;
+                }
+                if pressure_closed {
+                    self.pressure = None;
+                    continue;
+                }
+                item
+            } else {
+                self.input.next().await
+            };
+            let Some(batch) = next else {
+                break;
+            };
+            let batch = batch?;
             context.reduction_factor.add_total(batch.num_rows());
             let timer = elapsed_compute.timer();
             self.table.aggregate_batch(&batch)?;
@@ -426,14 +526,15 @@ mod tests {
     use crate::aggregates::clustered_test_util::{
         aggregate_expr_over_sorted_input, aggregate_over_sorted_input,
         assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
-        collect_under_limit, distinct_key_batches, full_batches, sum_over_sorted_input,
+        collect_under_limit, collect_with_pool, distinct_key_batches, full_batches,
+        sum_over_sorted_input,
     };
     use crate::test::TestMemoryExec;
     use arrow::array::{ArrayRef, Float64Array, Int64Array, ListArray};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion_common::test_util::batches_to_string;
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+        GreedyMemoryPool, MemoryPool, PressureAwareMemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_functions_aggregate::any_value::any_value_udaf;
@@ -534,6 +635,24 @@ mod tests {
     /// completed groups are emitted, the table must release that capacity, or
     /// reserving it fails the limit although the active group needs a few KB.
     /// The output must not change.
+    #[tokio::test]
+    async fn emits_completed_groups_under_soft_pressure() -> Result<()> {
+        let input = || batches(&[DataType::Int64], &[0..8193, 8192..16385, 16384..24576]);
+        let expected = run(input()?, Arc::new(UnboundedMemoryPool::default())).await?;
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let actual = run(input()?, Arc::clone(&pool) as Arc<dyn MemoryPool>).await?;
+        assert_eq!(batches_to_string(&actual), batches_to_string(&expected));
+        assert!(
+            pool.pressure_snapshot().unwrap().epoch > 0,
+            "soft pressure should have published a reclaim target"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn completed_groups_under_memory_pressure() -> Result<()> {
         let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
@@ -647,6 +766,39 @@ mod tests {
             GroupClusteringMode::Partial(_)
         ));
         collect_under_limit(&plan, 64 * 1024).await?;
+        Ok(())
+    }
+
+    /// Directed pressure on partial group clustering materializes all current
+    /// states, including incomplete groups, and resets the table.
+    #[tokio::test]
+    async fn partial_clustering_emits_states_under_soft_pressure() -> Result<()> {
+        let batches = [0..8193, 8192..16385, 16384..24576]
+            .into_iter()
+            .map(|range| vec![range.clone().collect(), range.collect()])
+            .collect();
+        let plan = aggregate_over_sorted_input(
+            AggregateMode::Partial,
+            &["k", "k2"],
+            batches,
+            sum_udaf(),
+        )?;
+        assert!(matches!(
+            plan.group_clustering_mode,
+            GroupClusteringMode::Partial(_)
+        ));
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let output =
+            collect_with_pool(&plan, Arc::clone(&pool) as Arc<dyn MemoryPool>).await?;
+        assert!(!output.is_empty());
+        assert!(
+            pool.pressure_snapshot().unwrap().epoch > 0,
+            "soft pressure should have published a reclaim target"
+        );
         Ok(())
     }
 }

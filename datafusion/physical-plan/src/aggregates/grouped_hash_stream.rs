@@ -51,7 +51,7 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_execution::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, MergeMemoryPool,
+    MemoryConsumer, MemoryPool, MemoryReservation, MergeMemoryPool, PressureSubscription,
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::PhysicalSortExpr;
@@ -379,6 +379,12 @@ pub(crate) struct GroupedHashAggregateStream {
 
     /// Reduction factor metric, calculated as `output_rows/input_rows` (only for partial aggregation)
     reduction_factor: Option<metrics::RatioMetrics>,
+
+    /// Directed memory pressure subscription for the spillable merge consumer.
+    pressure: Option<PressureSubscription>,
+
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
 }
 
 impl GroupedHashAggregateStream {
@@ -541,16 +547,19 @@ impl GroupedHashAggregateStream {
         };
 
         let group_values = new_group_values(group_schema, &group_clustering)?;
+        let pressure_reclaimable = oom_mode != OutOfMemoryMode::ReportError;
         let merge_pool = Arc::new(MergeMemoryPool::new(
             Arc::clone(context.memory_pool()),
             MemoryConsumer::new(name)
                 // We interpret 'can spill' as 'can handle memory back pressure'.
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
-                .with_can_spill(oom_mode != OutOfMemoryMode::ReportError),
+                .with_can_spill(pressure_reclaimable)
+                .with_pressure_reclaimable(pressure_reclaimable),
         ));
         let reservation = MemoryConsumer::new("GroupedHashAggregateStream state")
             .register(&(Arc::clone(&merge_pool) as Arc<dyn MemoryPool>));
+        let pressure = merge_pool.pressure_subscription();
         timer.done();
 
         let exec_state = ExecutionState::ReadingInput;
@@ -642,6 +651,8 @@ impl GroupedHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             skip_aggregation_probe,
             reduction_factor,
+            pressure,
+            last_spill_request_id: 0,
         })
     }
 }
@@ -656,6 +667,53 @@ impl Stream for GroupedHashAggregateStream {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
         loop {
+            // The legacy stream is synchronous. Check for a directed reclaim
+            // request on each poll; hard-limit allocation failures remain the
+            // fallback when the stream is not polled while pressure is active.
+            let pressure_request = self.pressure.as_ref().and_then(|pressure| {
+                let request = pressure.snapshot();
+                (request.spill_target_bytes > 0
+                    && request.request_id != self.last_spill_request_id)
+                    .then_some(request.request_id)
+            });
+            if matches!(&self.exec_state, ExecutionState::ReadingInput)
+                && let Some(request_id) = pressure_request
+            {
+                match self.oom_mode {
+                    OutOfMemoryMode::Spill => {
+                        if !self.group_values.is_empty() {
+                            self.spill()?;
+                            let batch_size = self.batch_size;
+                            self.clear_shrink(batch_size);
+                            self.update_memory_reservation()?;
+                        }
+                        self.last_spill_request_id = request_id;
+                        continue;
+                    }
+                    OutOfMemoryMode::EmitEarly => {
+                        self.last_spill_request_id = request_id;
+                        if self.group_values.len() > 1 {
+                            let n = if self.group_values.len() >= self.batch_size {
+                                self.group_values.len() / self.batch_size
+                                    * self.batch_size
+                            } else {
+                                self.group_values.len()
+                            };
+                            if let Some(emit_to) = self.group_clustering.oom_emit_to(n)
+                                && let Some(batch) = self.emit(emit_to, false)?
+                            {
+                                self.exec_state = ExecutionState::ProducingOutput(batch);
+                            }
+                        }
+                        continue;
+                    }
+                    OutOfMemoryMode::ReportError => {
+                        self.last_spill_request_id = request_id;
+                        continue;
+                    }
+                }
+            }
+
             match &self.exec_state {
                 ExecutionState::ReadingInput => 'reading_input: {
                     match ready!(self.input.poll_next_unpin(cx)) {
@@ -1080,7 +1138,11 @@ impl GroupedHashAggregateStream {
 
         // emit reduces the memory usage. Ignore Err from update_memory_reservation. Even if it is
         // over the target memory size after emission, we can emit again rather than returning Err.
-        let _ = self.update_memory_reservation();
+        // On the spill path, keep the reservation until `spill()` transfers it to the sort
+        // workspace instead of releasing it to the pool before reacquiring it.
+        if !spilling {
+            let _ = self.update_memory_reservation();
+        }
         let batch = RecordBatch::try_new(schema, output)?;
         debug_assert!(batch.num_rows() > 0);
 
@@ -1227,10 +1289,10 @@ impl GroupedHashAggregateStream {
         };
 
         // Free accumulated state now that data has been emitted into `emit`.
-        // This must happen before reserving sort memory so the pool has room.
-        // Use 0 to minimize allocated capacity and maximize memory available for sorting.
+        // The reservation itself is retained and transferred to the sort
+        // workspace below, so another consumer cannot take it between emit and
+        // sort.
         self.clear_shrink(0);
-        self.update_memory_reservation()?;
 
         let batch_size_ratio = self.batch_size as f32 / emit.num_rows() as f32;
         let batch_memory = get_record_batch_memory_size(&emit);
@@ -1243,8 +1305,9 @@ impl GroupedHashAggregateStream {
             + (emit.get_sliced_size()? as f32 * batch_size_ratio) as usize)
             .min(batch_memory * 2);
 
-        // If we can't grow even that, we have no choice but to return an error since we can't spill to disk without sorting the data first.
-        self.reservation.try_grow(sort_memory).map_err(|err| {
+        // Keep the already-held reservation for sorting. Only grow the
+        // difference if the sort estimate exceeds what was retained.
+        self.reservation.try_resize(sort_memory).map_err(|err| {
             resources_datafusion_err!(
                 "Failed to reserve memory for sort during spill: {err}"
             )
@@ -1263,8 +1326,8 @@ impl GroupedHashAggregateStream {
                 "HashAggSpill",
             )?;
 
-        // Shrink the memory we allocated for sorting as the sorting is fully done at this point.
-        self.reservation.shrink(sort_memory);
+        // Sorting is fully done; release the sort workspace.
+        self.reservation.free();
 
         match spillfile {
             Some((spillfile, max_record_batch_memory)) => {
@@ -1482,8 +1545,10 @@ mod tests {
     use crate::ExecutionPlan;
     use crate::aggregates::GroupClusteringMode;
     use crate::test::TestMemoryExec;
+    use crate::test::exec::BarrierExec;
     use arrow::array::{Int32Array, Int64Array, UInt32Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::PressureAwareMemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::{AggregateMetric, AggregateMetrics};
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, count::count_udaf};
@@ -1865,6 +1930,74 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_legacy_grouped_emits_early_on_soft_pressure_while_input_pending()
+    -> Result<()> {
+        let batch_size = 1024;
+        let num_groups = 4 * batch_size;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from((0..num_groups as i32).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(vec![1; num_groups])),
+            ],
+        )?;
+        let input = Arc::new(
+            BarrierExec::new(vec![vec![batch]], Arc::clone(&schema))
+                .without_start_barrier()
+                .with_finish_barrier()
+                .with_log(false),
+        );
+        let group_expr = vec![(col("group_col", &schema)?, "group_col".to_string())];
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("count_value")
+                .build()?,
+        )];
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(group_expr),
+            aggr_expr,
+            vec![None],
+            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&schema),
+        )?;
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+                8 * 1024 * 1024,
+                1,
+                0,
+            )))
+            .build_arc()?;
+        let mut task_ctx = TaskContext::default().with_runtime(runtime);
+        let session_config = task_ctx.session_config().clone().set(
+            "datafusion.execution.batch_size",
+            &datafusion_common::ScalarValue::UInt64(Some(batch_size as u64)),
+        );
+        task_ctx = task_ctx.with_session_config(session_config);
+        let task_ctx = Arc::new(task_ctx);
+
+        let mut stream = GroupedHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("directed pressure did not trigger an early emit")
+            .expect("stream ended early")?;
+        assert!(first.num_rows() > 0);
+
+        input.wait_finish().await;
+        let mut total_rows = first.num_rows();
+        while let Some(batch) = stream.next().await {
+            total_rows += batch?.num_rows();
+        }
+        assert_eq!(total_rows, num_groups);
         Ok(())
     }
 }

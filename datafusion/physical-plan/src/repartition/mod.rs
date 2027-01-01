@@ -49,7 +49,7 @@ use datafusion_common::{
 use datafusion_common::{Result, not_impl_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, PressureSubscription};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -165,6 +165,8 @@ type InputPartitionsToCurrentPartitionReceiver = Vec<DistributionReceiver<MaybeB
 struct OutputChannel {
     sender: DistributionSender<MaybeBatch>,
     reservation: SharedMemoryReservation,
+    /// Directed pressure subscription for this output partition's reservation.
+    pressure: Option<PressureSubscription>,
     spill_writer: SpillPoolSink,
     shared_coalescer: Option<SharedCoalescer>,
 }
@@ -218,10 +220,22 @@ impl OutputChannel {
     /// Used after [`OutputChannel::coalesce`] for performance purposes.
     async fn send(&mut self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
         let size = batch.get_array_memory_size();
+        // If the reclaim planner selected this output partition, spill new
+        // batches instead of growing its memory reservation. Existing in-flight
+        // batches remain reserved until the consumer receives them.
+        let spill_on_pressure = self
+            .pressure
+            .as_ref()
+            .is_some_and(|pressure| pressure.snapshot().spill_target_bytes > 0);
 
         // Decide the payload outside of any await: never hold a MutexGuard
         // across an await point.
-        let (payload, is_memory_batch) = {
+        let (payload, is_memory_batch) = if spill_on_pressure {
+            match self.spill_writer.push_batch(&batch) {
+                Ok(()) => (Ok(RepartitionBatch::Spilled), false),
+                Err(err) => (Err(err), false),
+            }
+        } else {
             match self.reservation.try_grow(size) {
                 Ok(_) => (Ok(RepartitionBatch::Memory(batch)), true),
                 Err(_) => match self.spill_writer.push_batch(&batch) {
@@ -491,9 +505,12 @@ impl RepartitionExecState {
 
         let mut channels = HashMap::with_capacity(txs.len());
         for (partition, (tx, rx)) in txs.into_iter().zip(rxs).enumerate() {
+            let disk_spill_enabled =
+                context.runtime_env().disk_manager.tmp_files_enabled();
             let reservation = Arc::new(
                 MemoryConsumer::new(format!("{name}[{partition}]"))
                     .with_can_spill(true)
+                    .with_pressure_reclaimable(disk_spill_enabled)
                     .register(context.memory_pool()),
             );
 
@@ -591,6 +608,16 @@ impl RepartitionExecState {
                         OutputChannel {
                             sender: channels.tx[i].clone(),
                             reservation: Arc::clone(&channels.reservation),
+                            pressure: context
+                                .runtime_env()
+                                .disk_manager
+                                .tmp_files_enabled()
+                                .then(|| {
+                                    context.memory_pool().subscribe_pressure_for(
+                                        channels.reservation.consumer(),
+                                    )
+                                })
+                                .flatten(),
                             spill_writer: channels.spill_writers.take_for_input(i)?,
                             shared_coalescer: channels.shared_coalescer.clone(),
                         },
@@ -2673,6 +2700,7 @@ mod tests {
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_common_runtime::JoinSet;
     use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::memory_pool::{MemoryPool, PressureAwareMemoryPool};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::{
         LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint,
@@ -4539,6 +4567,49 @@ mod tests {
             spilled_bytes
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repartition_spills_on_pressure_without_hard_limit() -> Result<()> {
+        let schema = test_schema(false);
+        let partition = create_vec_batches(50);
+        let input_partitions = vec![partition];
+        let partitioning = Partitioning::RoundRobinBatch(4);
+
+        // Soft pressure starts on the first allocation; the hard limit is large
+        // enough that only the directed pressure target can cause spilling.
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            10 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let exec =
+            TestMemoryExec::try_new_exec(&input_partitions, Arc::clone(&schema), None)?;
+        // Emit each 8-row input batch immediately instead of coalescing all of
+        // them into a single channel send.
+        let exec = RepartitionExec::try_new(exec, partitioning)?.with_batch_size(8)?;
+
+        let mut total_rows = 0;
+        for i in 0..exec.partitioning().partition_count() {
+            let mut stream = exec.execute(i, Arc::clone(&task_ctx))?;
+            while let Some(result) = stream.next().await {
+                total_rows += result?.num_rows();
+            }
+        }
+        assert_eq!(total_rows, 50 * 8);
+
+        let metrics = exec.metrics().unwrap();
+        assert!(
+            metrics.spill_count().unwrap() > 0,
+            "pressure should spill new batches"
+        );
+        assert!(metrics.spilled_rows().unwrap() > 0);
         Ok(())
     }
 

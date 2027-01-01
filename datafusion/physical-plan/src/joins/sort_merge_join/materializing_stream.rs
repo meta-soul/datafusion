@@ -40,7 +40,7 @@ use datafusion_common::instant::Instant;
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, exec_err, internal_err,
 };
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::{MemoryReservation, PressureSubscription};
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_execution::{SpillFile, TryEmitter, async_try_stream};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -438,6 +438,10 @@ pub(super) struct MaterializingSortMergeJoinStream {
     pub join_metrics: SortMergeJoinMetrics,
     /// Memory reservation
     pub reservation: MemoryReservation,
+    /// Directed memory pressure subscription for this stream's reservation.
+    pub pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    pub last_spill_request_id: u64,
     /// Runtime env
     pub runtime_env: Arc<RuntimeEnv>,
     /// A unique id per streamed batch, tagging deferred-filter metadata so
@@ -640,6 +644,15 @@ impl MaterializingSortMergeJoinStream {
         } else {
             None
         };
+        let pressure = runtime_env
+            .disk_manager
+            .tmp_files_enabled()
+            .then(|| {
+                runtime_env
+                    .memory_pool
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
         let mut this = Self {
             sort_options,
             null_equality,
@@ -667,6 +680,8 @@ impl MaterializingSortMergeJoinStream {
             join_type,
             join_metrics,
             reservation,
+            pressure,
+            last_spill_request_id: 0,
             runtime_env,
             spill_manager,
             spilled_batch_count: 0,
@@ -712,6 +727,7 @@ impl MaterializingSortMergeJoinStream {
 
         // 2. Merge-scan while the join can still produce output.
         while !self.finished() {
+            self.handle_pressure()?;
             // Flush the deferred-filtering pipeline once a full batch of
             // rows accumulated (filtered outer joins output through it).
             if self.deferred_filtering
@@ -1150,15 +1166,8 @@ impl MaterializingSortMergeJoinStream {
     /// the streamed input has no more rows.
     async fn load_next_streamed_batch(&mut self) -> Result<()> {
         loop {
-            // Loading a new streamed batch freezes the current one, which
-            // materializes buffered columns — restore any spilled buffered
-            // batches it needs first.
-            self.restore_spilled_batches_for_freeze().await?;
-
             // The child's execution time is its own, not join_time.
-            self.stop_join_time();
-            let item = self.streamed.next().await.transpose();
-            self.start_join_time();
+            let item = self.next_streamed_or_pressure().await;
             match item? {
                 None => {
                     // Release the streamed input pipeline's resources.
@@ -1170,6 +1179,12 @@ impl MaterializingSortMergeJoinStream {
                 }
                 Some(batch) => {
                     if batch.num_rows() > 0 {
+                        // Loading a new streamed batch freezes the current one,
+                        // which materializes buffered columns. Restore any
+                        // spilled buffered batches it needs after the
+                        // pressure-aware await and immediately before freezing,
+                        // so pressure handling cannot re-spill them first.
+                        self.restore_spilled_batches_for_freeze().await?;
                         self.freeze_streamed()?;
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
@@ -1188,6 +1203,132 @@ impl MaterializingSortMergeJoinStream {
     fn free_reservation(&mut self, buffered_batch: &BufferedBatch) {
         if buffered_batch.reserved_amount > 0 {
             self.reservation.shrink(buffered_batch.reserved_amount);
+        }
+    }
+
+    /// Spill in-memory buffered batches until at least `target_bytes` of
+    /// reservation are released, or no more buffered batches can be spilled.
+    /// Returns the number of bytes released.
+    fn spill_buffered_batches_on_pressure(
+        &mut self,
+        target_bytes: usize,
+    ) -> Result<usize> {
+        let mut released = 0usize;
+        for buffered_batch in &mut self.buffered_data.batches {
+            if released >= target_bytes {
+                break;
+            }
+            let BufferedBatchState::InMemory(batch) = &buffered_batch.batch else {
+                continue;
+            };
+            let spill_file = self
+                .spill_manager
+                .spill_record_batch_and_finish(
+                    std::slice::from_ref(batch),
+                    "sort_merge_join_buffered_spill",
+                )?
+                .expect("Spilling a buffered batch produced no spill file");
+            buffered_batch.batch = BufferedBatchState::Spilled(spill_file);
+            self.spilled_batch_count += 1;
+            let freed = buffered_batch
+                .reserved_amount
+                .saturating_sub(buffered_batch.join_arrays_mem);
+            if freed > 0 {
+                self.reservation.shrink(freed);
+                buffered_batch.reserved_amount = buffered_batch.join_arrays_mem;
+                released += freed;
+            }
+        }
+        self.join_metrics
+            .peak_mem_used()
+            .set_max(self.reservation.size());
+        Ok(released)
+    }
+
+    /// Handle a directed pressure request by spilling buffered batches.
+    fn handle_pressure(&mut self) -> Result<()> {
+        let Some(request) = self.pressure.as_ref().map(|p| p.snapshot()) else {
+            return Ok(());
+        };
+        if request.spill_target_bytes > 0
+            && request.request_id != self.last_spill_request_id
+        {
+            let released =
+                self.spill_buffered_batches_on_pressure(request.spill_target_bytes)?;
+            if released > 0 {
+                self.last_spill_request_id = request.request_id;
+            }
+        }
+        Ok(())
+    }
+
+    /// Await the next streamed batch while reacting to directed memory
+    /// pressure.
+    async fn next_streamed_or_pressure(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            self.handle_pressure()?;
+            self.stop_join_time();
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = if let Some(subscription) = self.pressure.as_mut() {
+                tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => handled_pressure = true,
+                            Err(_) => pressure_closed = true,
+                        }
+                        None
+                    }
+                    batch = self.streamed.next() => batch,
+                }
+            } else {
+                self.streamed.next().await
+            };
+            self.start_join_time();
+            if pressure_closed {
+                self.pressure = None;
+                continue;
+            }
+            if handled_pressure {
+                continue;
+            }
+            return item.transpose();
+        }
+    }
+
+    /// Await the next buffered batch while reacting to directed memory
+    /// pressure.
+    async fn next_buffered_or_pressure(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            self.handle_pressure()?;
+            self.stop_join_time();
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = if let Some(subscription) = self.pressure.as_mut() {
+                tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => handled_pressure = true,
+                            Err(_) => pressure_closed = true,
+                        }
+                        None
+                    }
+                    batch = self.buffered.next() => batch,
+                }
+            } else {
+                self.buffered.next().await
+            };
+            self.start_join_time();
+            if pressure_closed {
+                self.pressure = None;
+                continue;
+            }
+            if handled_pressure {
+                continue;
+            }
+            return item.transpose();
         }
     }
 
@@ -1352,9 +1493,7 @@ impl MaterializingSortMergeJoinStream {
     async fn load_next_buffered_batch(&mut self) -> Result<bool> {
         loop {
             // The child's execution time is its own, not join_time.
-            self.stop_join_time();
-            let item = self.buffered.next().await.transpose();
-            self.start_join_time();
+            let item = self.next_buffered_or_pressure().await;
             match item? {
                 None => {
                     // Release the buffered input pipeline's resources.
@@ -1404,9 +1543,7 @@ impl MaterializingSortMergeJoinStream {
                 }
             } else {
                 // The child's execution time is its own, not join_time.
-                self.stop_join_time();
-                let item = self.buffered.next().await.transpose();
-                self.start_join_time();
+                let item = self.next_buffered_or_pressure().await;
                 match item? {
                     None => {
                         // Group complete; the input is done but the group is

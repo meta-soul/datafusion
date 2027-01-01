@@ -56,7 +56,8 @@ use datafusion_execution::disk_manager::{
     DiskManager, DiskManagerBuilder, DiskManagerMode,
 };
 use datafusion_execution::memory_pool::{
-    FairSpillPool, MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+    FairSpillPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    PressureAwareMemoryPool, UnboundedMemoryPool,
 };
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_execution::spill_file::{SpillFile, SpillWriter, TempFileFactory};
@@ -3300,6 +3301,193 @@ async fn fair_spill_pool_leaves_room_for_the_streamed_sort() -> Result<()> {
     assert_eq!(
         batches_to_sort_string(&spilled),
         batches_to_sort_string(&unbounded)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materializing_smj_spills_on_soft_pressure() -> Result<()> {
+    let left = build_table(
+        ("a1", &vec![0, 1, 2, 3, 4, 5]),
+        ("b1", &vec![1, 2, 3, 4, 5, 6]),
+        ("c1", &vec![10, 20, 30, 40, 50, 60]),
+    );
+    let right = build_table(
+        ("a2", &vec![0, 1, 2, 3, 4, 5]),
+        ("b2", &vec![1, 2, 3, 4, 5, 6]),
+        ("c2", &vec![100, 200, 300, 400, 500, 600]),
+    );
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+    )];
+
+    async fn run(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: JoinOn,
+        runtime: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+    ) -> Result<(Vec<RecordBatch>, usize)> {
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join = join(left, right, on, Inner)?;
+        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+        let spill_count = join.metrics().unwrap().spill_count().unwrap_or(0);
+        Ok((batches, spill_count))
+    }
+
+    let pressure_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        )))
+        .build_arc()?;
+    let (actual, spill_count) = run(
+        Arc::clone(&left),
+        Arc::clone(&right),
+        on.clone(),
+        pressure_runtime,
+    )
+    .await?;
+    assert!(
+        spill_count > 0,
+        "soft pressure should spill buffered batches"
+    );
+
+    let unbounded_runtime = RuntimeEnvBuilder::new().build_arc()?;
+    let (expected, unbounded_spill_count) =
+        run(left, right, on, unbounded_runtime).await?;
+    assert_eq!(unbounded_spill_count, 0);
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    Ok(())
+}
+
+/// Regression: a restored buffered batch must not be re-spilled by pressure
+/// handling before the streamed batch is frozen and reads it.
+#[tokio::test]
+async fn materializing_smj_does_not_respill_restored_batch() -> Result<()> {
+    let streamed = build_table_from_batches(vec![
+        build_table_i32(
+            ("a1", &vec![1, 2]),
+            ("b1", &vec![1, 2]),
+            ("c1", &vec![10, 20]),
+        ),
+        build_table_i32(
+            ("a1", &vec![3, 4]),
+            ("b1", &vec![3, 4]),
+            ("c1", &vec![30, 40]),
+        ),
+    ]);
+    let buffered = build_table_from_batches(vec![
+        build_table_i32(
+            ("a2", &vec![1, 2]),
+            ("b2", &vec![1, 2]),
+            ("c2", &vec![100, 200]),
+        ),
+        build_table_i32(
+            ("a2", &vec![3, 4]),
+            ("b2", &vec![3, 4]),
+            ("c2", &vec![300, 400]),
+        ),
+    ]);
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("b1", &streamed.schema())?) as _,
+        Arc::new(Column::new_with_schema("b2", &buffered.schema())?) as _,
+    )];
+
+    async fn run(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: JoinOn,
+        runtime: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+    ) -> Result<(Vec<RecordBatch>, usize)> {
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join = join(left, right, on, Inner)?;
+        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+        let spill_count = join.metrics().unwrap().spill_count().unwrap_or(0);
+        Ok((batches, spill_count))
+    }
+
+    let pressure_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        )))
+        .build_arc()?;
+    let (actual, spill_count) = run(
+        Arc::clone(&streamed),
+        Arc::clone(&buffered),
+        on.clone(),
+        pressure_runtime,
+    )
+    .await?;
+    assert!(
+        spill_count > 0,
+        "soft pressure should spill buffered batches"
+    );
+
+    let unbounded_runtime = RuntimeEnvBuilder::new().build_arc()?;
+    let (expected, unbounded_spill_count) =
+        run(streamed, buffered, on, unbounded_runtime).await?;
+    assert_eq!(unbounded_spill_count, 0);
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bitwise_smj_spills_on_soft_pressure() -> Result<()> {
+    let FilteredBitwiseSpillFixture {
+        left,
+        right,
+        on,
+        sort_options,
+        filter,
+    } = filtered_bitwise_spill_fixture()?;
+
+    let pressure_runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        )))
+        .build_arc()?;
+    let task_ctx = Arc::new(TaskContext::default().with_runtime(pressure_runtime));
+    let join = SortMergeJoinExec::try_new(
+        Arc::clone(&left),
+        Arc::clone(&right),
+        on.clone(),
+        Some(filter.clone()),
+        LeftSemi,
+        sort_options.clone(),
+        NullEquality::NullEqualsNothing,
+    )?;
+    let actual = common::collect(join.execute(0, task_ctx)?).await?;
+    assert!(
+        join.metrics().unwrap().spill_count().unwrap_or(0) > 0,
+        "soft pressure should spill the inner key buffer"
+    );
+
+    let task_ctx = Arc::new(TaskContext::default());
+    let join = SortMergeJoinExec::try_new(
+        left,
+        right,
+        on,
+        Some(filter),
+        LeftSemi,
+        sort_options,
+        NullEquality::NullEqualsNothing,
+    )?;
+    let expected = common::collect(join.execute(0, task_ctx)?).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
     );
     Ok(())
 }

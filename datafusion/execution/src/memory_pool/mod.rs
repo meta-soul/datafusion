@@ -6,6 +6,7 @@
 //! help with allocation accounting.
 
 use datafusion_common::{Result, internal_datafusion_err};
+use futures::future::BoxFuture;
 use std::any::Any;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
@@ -15,6 +16,9 @@ mod drift;
 mod merge_memory_pool;
 mod peak_recording;
 mod pool;
+mod pressure;
+mod pressure_pool;
+mod task_memory_pool;
 
 #[cfg(feature = "arrow_buffer_pool")]
 pub mod arrow;
@@ -30,6 +34,9 @@ pub use drift::*;
 pub use merge_memory_pool::{MergeMemoryPool, WorkspaceLoan};
 pub use peak_recording::*;
 pub use pool::*;
+pub use pressure::*;
+pub use pressure_pool::*;
+pub use task_memory_pool::*;
 
 /// Tracks and potentially limits memory use across operators during execution.
 ///
@@ -219,6 +226,53 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     fn memory_limit(&self) -> MemoryLimit {
         MemoryLimit::Unknown
     }
+
+    /// Return a snapshot of global memory pressure, if this pool publishes it.
+    fn pressure_snapshot(&self) -> Option<PressureSnapshot> {
+        None
+    }
+
+    /// Subscribe to directed pressure for a registered consumer.
+    ///
+    /// Returns `None` if the pool does not support pressure notifications or
+    /// the consumer is not registered.
+    fn subscribe_pressure_for(
+        &self,
+        _consumer: &MemoryConsumer,
+    ) -> Option<PressureSubscription> {
+        None
+    }
+
+    /// Set or clear an explicit quota for an owner.
+    ///
+    /// Pools without owner quotas ignore this call.
+    fn set_owner_quota(&self, _owner: &MemoryOwner, _quota: Option<usize>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return a future that resolves once reserved memory is at most
+    /// `target_used`.
+    ///
+    /// This is a coarse pool-level wait helper, not a per-reservation
+    /// `poll_grow`. Pools without pressure support return `None`.
+    fn wait_for_pressure_below(
+        &self,
+        _target_used: usize,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        None
+    }
+
+    /// Mark all consumers of `owner` as cancelled.
+    ///
+    /// Fallible allocations through [`MemoryPool::try_grow`] are rejected
+    /// after cancellation. Infallible [`MemoryPool::grow`] and existing
+    /// reservations are unaffected; RAII drop releases held memory.
+    fn cancel_owner(&self, _owner: &MemoryOwner) {}
+
+    /// Return whether `owner` has been marked cancelled.
+    fn is_owner_cancelled(&self, _owner: &MemoryOwner) -> bool {
+        false
+    }
 }
 
 impl dyn MemoryPool {
@@ -258,6 +312,11 @@ pub struct MemoryConsumer {
     name: String,
     can_spill: bool,
     id: usize,
+    owner: MemoryOwner,
+    class: ConsumerClass,
+    class_explicit: bool,
+    pressure_policy: PressurePolicy,
+    pressure_reclaimable: bool,
 }
 
 impl PartialEq for MemoryConsumer {
@@ -268,6 +327,11 @@ impl PartialEq for MemoryConsumer {
         if is_same_id {
             assert_eq!(self.name, other.name);
             assert_eq!(self.can_spill, other.can_spill);
+            assert_eq!(self.owner, other.owner);
+            assert_eq!(self.class, other.class);
+            assert_eq!(self.class_explicit, other.class_explicit);
+            assert_eq!(self.pressure_policy, other.pressure_policy);
+            assert_eq!(self.pressure_reclaimable, other.pressure_reclaimable);
         }
 
         is_same_id
@@ -281,6 +345,11 @@ impl Hash for MemoryConsumer {
         self.id.hash(state);
         self.name.hash(state);
         self.can_spill.hash(state);
+        self.owner.hash(state);
+        self.class.hash(state);
+        self.class_explicit.hash(state);
+        self.pressure_policy.hash(state);
+        self.pressure_reclaimable.hash(state);
     }
 }
 
@@ -296,6 +365,11 @@ impl MemoryConsumer {
             name: name.into(),
             can_spill: false,
             id: Self::new_unique_id(),
+            owner: MemoryOwner::default(),
+            class: ConsumerClass::default(),
+            class_explicit: false,
+            pressure_policy: PressurePolicy::default(),
+            pressure_reclaimable: false,
         }
     }
 
@@ -307,6 +381,11 @@ impl MemoryConsumer {
             name: self.name.clone(),
             can_spill: self.can_spill,
             id: Self::new_unique_id(),
+            owner: self.owner.clone(),
+            class: self.class,
+            class_explicit: self.class_explicit,
+            pressure_policy: self.pressure_policy,
+            pressure_reclaimable: self.pressure_reclaimable,
         }
     }
 
@@ -330,6 +409,87 @@ impl MemoryConsumer {
         &self.name
     }
 
+    /// Set the owner metadata for this consumer.
+    pub fn with_owner(mut self, owner: MemoryOwner) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// Set the query priority in the owner metadata.
+    pub fn with_priority(mut self, priority: QueryPriority) -> Self {
+        self.owner.priority = Some(priority);
+        self
+    }
+
+    /// Set the consumer class.
+    pub fn with_class(mut self, class: ConsumerClass) -> Self {
+        self.class = class;
+        self.class_explicit = true;
+        self
+    }
+
+    /// Return a copy with the same id and metadata replaced by a task-level
+    /// owner injection wrapper.
+    pub(crate) fn with_injected_metadata(
+        &self,
+        owner: MemoryOwner,
+        class: ConsumerClass,
+    ) -> Self {
+        Self {
+            name: self.name.clone(),
+            can_spill: self.can_spill,
+            id: self.id,
+            owner,
+            class,
+            class_explicit: true,
+            pressure_policy: self.pressure_policy,
+            pressure_reclaimable: self.pressure_reclaimable,
+        }
+    }
+
+    /// Set how this consumer reacts to soft memory pressure.
+    pub fn with_pressure_policy(mut self, pressure_policy: PressurePolicy) -> Self {
+        self.pressure_policy = pressure_policy;
+        self
+    }
+
+    /// Opt this consumer into directed pressure reclaim.
+    ///
+    /// A pool that publishes directed pressure may ask only consumers with
+    /// `pressure_reclaimable` set to release memory. This is independent of
+    /// [`Self::with_can_spill`]: an operator may be able to spill to disk
+    /// without handling directed pressure, or handle pressure (for example by
+    /// emitting partial state early) without writing spill files.
+    pub fn with_pressure_reclaimable(mut self, pressure_reclaimable: bool) -> Self {
+        self.pressure_reclaimable = pressure_reclaimable;
+        self
+    }
+
+    /// Return whether this consumer handles directed pressure reclaim.
+    pub fn pressure_reclaimable(&self) -> bool {
+        self.pressure_reclaimable
+    }
+
+    /// Return the owner metadata of this consumer.
+    pub fn owner(&self) -> &MemoryOwner {
+        &self.owner
+    }
+
+    /// Return the consumer class.
+    pub fn class(&self) -> ConsumerClass {
+        self.class
+    }
+
+    /// Return the query priority in the owner metadata.
+    pub fn priority(&self) -> Option<QueryPriority> {
+        self.owner.priority
+    }
+
+    /// Return the pressure policy of this consumer.
+    pub fn pressure_policy(&self) -> PressurePolicy {
+        self.pressure_policy
+    }
+
     /// Registers this [`MemoryConsumer`] with the provided [`MemoryPool`] returning
     /// a [`MemoryReservation`] that can be used to grow or shrink the memory reservation
     pub fn register(self, pool: &Arc<dyn MemoryPool>) -> MemoryReservation {
@@ -341,6 +501,16 @@ impl MemoryConsumer {
             }),
             size: atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Register this consumer after replacing its owner metadata.
+    pub fn register_with_owner(
+        mut self,
+        pool: &Arc<dyn MemoryPool>,
+        owner: MemoryOwner,
+    ) -> MemoryReservation {
+        self.owner = owner;
+        self.register(pool)
     }
 }
 
