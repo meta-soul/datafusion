@@ -167,6 +167,7 @@ impl ClusteredPartialAggregateStream {
                     table.group_clustering(),
                     GroupClustering::Partial(_)
                 ))
+                .with_pressure_reclaimable(true)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
@@ -525,7 +526,8 @@ mod tests {
     use crate::aggregates::clustered_test_util::{
         aggregate_expr_over_sorted_input, aggregate_over_sorted_input,
         assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
-        collect_under_limit, distinct_key_batches, full_batches, sum_over_sorted_input,
+        collect_under_limit, collect_with_pool, distinct_key_batches, full_batches,
+        sum_over_sorted_input,
     };
     use crate::test::TestMemoryExec;
     use arrow::array::{ArrayRef, Float64Array, Int64Array, ListArray};
@@ -642,8 +644,12 @@ mod tests {
             1,
             0,
         ));
-        let actual = run(input()?, pool).await?;
+        let actual = run(input()?, Arc::clone(&pool) as Arc<dyn MemoryPool>).await?;
         assert_eq!(batches_to_string(&actual), batches_to_string(&expected));
+        assert!(
+            pool.pressure_snapshot().unwrap().epoch > 0,
+            "soft pressure should have published a reclaim target"
+        );
         Ok(())
     }
 
@@ -760,6 +766,39 @@ mod tests {
             GroupClusteringMode::Partial(_)
         ));
         collect_under_limit(&plan, 64 * 1024).await?;
+        Ok(())
+    }
+
+    /// Directed pressure on partial group clustering materializes all current
+    /// states, including incomplete groups, and resets the table.
+    #[tokio::test]
+    async fn partial_clustering_emits_states_under_soft_pressure() -> Result<()> {
+        let batches = [0..8193, 8192..16385, 16384..24576]
+            .into_iter()
+            .map(|range| vec![range.clone().collect(), range.collect()])
+            .collect();
+        let plan = aggregate_over_sorted_input(
+            AggregateMode::Partial,
+            &["k", "k2"],
+            batches,
+            sum_udaf(),
+        )?;
+        assert!(matches!(
+            plan.group_clustering_mode,
+            GroupClusteringMode::Partial(_)
+        ));
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let output =
+            collect_with_pool(&plan, Arc::clone(&pool) as Arc<dyn MemoryPool>).await?;
+        assert!(!output.is_empty());
+        assert!(
+            pool.pressure_snapshot().unwrap().epoch > 0,
+            "soft pressure should have published a reclaim target"
+        );
         Ok(())
     }
 }

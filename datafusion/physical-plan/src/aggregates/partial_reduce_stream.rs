@@ -9,7 +9,9 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReservation, PressureSubscription,
+};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
@@ -77,6 +79,11 @@ pub(crate) struct PartialReduceHashAggregateStream {
     /// Number of times accumulated states were emitted due to memory pressure.
     early_emit_count: Count,
 
+    /// Directed memory pressure subscription for this stream's reservation.
+    pressure: Option<PressureSubscription>,
+    /// Last pressure request handled by this stream.
+    last_spill_request_id: u64,
+
     /// The hash table owns the lower-level state for emitting output batches.
     ///
     /// This will be None after the stream is created
@@ -122,10 +129,14 @@ impl PartialReduceHashAggregateStream {
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
+                .with_pressure_reclaimable(true)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
+        let pressure = context
+            .memory_pool()
+            .subscribe_pressure_for(reservation.consumer());
 
         Ok(Self {
             schema,
@@ -134,6 +145,8 @@ impl PartialReduceHashAggregateStream {
             baseline_metrics,
             reservation,
             early_emit_count,
+            pressure,
+            last_spill_request_id: 0,
             hash_table: Some(hash_table),
         })
     }
@@ -158,33 +171,122 @@ impl PartialReduceHashAggregateStream {
             debug_assert!(hash_table.is_building());
             let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
-            while let Some(batch) = self.input.next().await.transpose()? {
-                let timer = elapsed_compute.timer();
+            let mut pressure = self.pressure.take();
+            let input_schema = self.input.schema();
+            let mut input = std::mem::replace(
+                &mut self.input,
+                Box::pin(EmptyRecordBatchStream::new(input_schema)),
+            );
 
-                let state = self.handle_input_batch(&batch, &mut hash_table)?;
-                // Avoid holding on the batch
-                drop(batch);
-
-                match state {
-                    HandleInputResult::ProcessNext => {}
-                    HandleInputResult::OOM => {
-                        let materialized_group_states = hash_table.take_state_batch()?.ok_or_else(|| {
-                            internal_datafusion_err!(
-                                "Partial reduce hash aggregate ran out of memory with no aggregated groups"
+            let consume_result: Result<()> = async {
+                // Handle a pressure target that was already active at
+                // subscription time.
+                if let Some(subscription) = pressure.as_ref() {
+                    let request = subscription.snapshot();
+                    if request.spill_target_bytes > 0
+                        && request.request_id != self.last_spill_request_id
+                    {
+                        if let Some(materialized_group_states) =
+                            hash_table.take_state_batch()?
+                        {
+                            self.early_emit_count.add(1);
+                            self.emit_on_memory_pressure(
+                                materialized_group_states,
+                                &mut emitter,
+                                hash_table.memory_size(),
                             )
-                        })?;
-
-                        self.early_emit_count.add(1);
-                        timer.done();
-                        self.emit_on_memory_pressure(
-                            materialized_group_states,
-                            &mut emitter,
-                            hash_table.memory_size(),
-                        )
-                        .await?;
+                            .await?;
+                        }
+                        self.last_spill_request_id = request.request_id;
                     }
                 }
+
+                loop {
+                    let next = if let Some(subscription) = pressure.as_mut() {
+                        let mut handled_pressure = false;
+                        let mut pressure_closed = false;
+                        let item = tokio::select! {
+                            biased;
+                            changed = subscription.changed() => {
+                                match changed {
+                                    Ok(()) => {
+                                        let request = subscription.snapshot();
+                                        if request.spill_target_bytes > 0
+                                            && request.request_id
+                                                != self.last_spill_request_id
+                                        {
+                                            if let Some(materialized_group_states) =
+                                                hash_table.take_state_batch()?
+                                            {
+                                                self.early_emit_count.add(1);
+                                                self.emit_on_memory_pressure(
+                                                    materialized_group_states,
+                                                    &mut emitter,
+                                                    hash_table.memory_size(),
+                                                )
+                                                .await?;
+                                            }
+                                            self.last_spill_request_id =
+                                                request.request_id;
+                                        }
+                                        handled_pressure = true;
+                                        None
+                                    }
+                                    Err(_) => {
+                                        pressure_closed = true;
+                                        None
+                                    }
+                                }
+                            }
+                            batch = input.next() => batch,
+                        };
+                        if handled_pressure {
+                            continue;
+                        }
+                        if pressure_closed {
+                            pressure = None;
+                            continue;
+                        }
+                        item
+                    } else {
+                        input.next().await
+                    };
+                    let Some(batch) = next else {
+                        break;
+                    };
+                    let batch = batch?;
+                    let timer = elapsed_compute.timer();
+
+                    let state = self.handle_input_batch(&batch, &mut hash_table)?;
+                    // Avoid holding on the batch
+                    drop(batch);
+
+                    match state {
+                        HandleInputResult::ProcessNext => {}
+                        HandleInputResult::OOM => {
+                            let materialized_group_states = hash_table.take_state_batch()?.ok_or_else(|| {
+                                internal_datafusion_err!(
+                                    "Partial reduce hash aggregate ran out of memory with no aggregated groups"
+                                )
+                            })?;
+
+                            self.early_emit_count.add(1);
+                            timer.done();
+                            self.emit_on_memory_pressure(
+                                materialized_group_states,
+                                &mut emitter,
+                                hash_table.memory_size(),
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                Ok(())
             }
+            .await;
+            self.input = input;
+            self.pressure = pressure;
+            consume_result?;
 
             let timer = elapsed_compute.timer();
 
@@ -339,6 +441,7 @@ mod tests {
     use arrow::array::{AsArray, Int32Array, Int64Array, RecordBatch};
     use arrow::datatypes::Int32Type;
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::PressureAwareMemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_execution::{SendableRecordBatchStream, TaskContext};
     use datafusion_functions_aggregate::count::count_udaf;
@@ -364,6 +467,39 @@ mod tests {
         Arc<BarrierExec>,
         Arc<datafusion_execution::runtime_env::RuntimeEnv>,
     )> {
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(memory_limit, 1.0)
+            .build_arc()?;
+        partial_reduce_stream_with_runtime(runtime, batch_size, num_groups)
+    }
+
+    fn partial_reduce_stream_under_pressure(
+        batch_size: usize,
+        num_groups: usize,
+    ) -> datafusion_common::Result<(
+        SendableRecordBatchStream,
+        Arc<BarrierExec>,
+        Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+    )> {
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+                8 * 1024 * 1024,
+                1,
+                0,
+            )))
+            .build_arc()?;
+        partial_reduce_stream_with_runtime(runtime, batch_size, num_groups)
+    }
+
+    fn partial_reduce_stream_with_runtime(
+        runtime: Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+        batch_size: usize,
+        num_groups: usize,
+    ) -> datafusion_common::Result<(
+        SendableRecordBatchStream,
+        Arc<BarrierExec>,
+        Arc<datafusion_execution::runtime_env::RuntimeEnv>,
+    )> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("group_col", DataType::Int32, false),
             Field::new("value_col_state", DataType::Int64, false),
@@ -380,10 +516,6 @@ mod tests {
             ],
         )?;
         let input_partitions = vec![vec![batch]];
-
-        let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(memory_limit, 1.0)
-            .build_arc()?;
 
         let mut task_ctx = TaskContext::default().with_runtime(Arc::clone(&runtime));
         let session_config = task_ctx.session_config().clone().set(
@@ -642,6 +774,31 @@ mod tests {
         }
         assert_eq!(total_rows, num_groups);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_reduce_hash_stream_emits_on_soft_pressure_while_input_pending()
+    -> datafusion_common::Result<()> {
+        let batch_size = 1024;
+        let num_groups = 4 * batch_size;
+        let (mut stream, input, _runtime) =
+            partial_reduce_stream_under_pressure(batch_size, num_groups)?;
+
+        // The input has not finished; any output must come from the directed
+        // pressure subscription rather than normal end-of-input output.
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("directed pressure did not trigger an early emit")
+            .expect("stream ended early")?;
+        assert_eq!(first.num_rows(), batch_size);
+
+        input.wait_finish().await;
+        let mut total_rows = first.num_rows();
+        while let Some(batch) = stream.next().await {
+            total_rows += batch?.num_rows();
+        }
+        assert_eq!(total_rows, num_groups);
         Ok(())
     }
 }

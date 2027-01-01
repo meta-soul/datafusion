@@ -268,6 +268,7 @@ impl PartialHashAggregateStream {
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
+                .with_pressure_reclaimable(true)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
@@ -689,13 +690,18 @@ impl FinalHashAggregateStream {
         let reservation =
             MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
+                .with_pressure_reclaimable(can_spill)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
-        let pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(reservation.consumer());
+        let pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         Ok(Self {
             schema,

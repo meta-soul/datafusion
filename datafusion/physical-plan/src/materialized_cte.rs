@@ -43,7 +43,8 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{
-    MemoryConsumer, MemoryReservation, PressureSubscription,
+    ConsumerPressure, MemoryConsumer, MemoryLimit, MemoryReservation,
+    PressureSubscription,
 };
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -336,16 +337,29 @@ async fn buffer_body(
     .with_compression_type(context.session_config().spill_compression());
     let buffered_rows = MetricBuilder::new(&metrics).global_counter("buffered_rows");
 
+    let disk_spill_enabled = context.runtime_env().disk_manager.tmp_files_enabled();
+    let body_partitions = body.output_partitioning().partition_count();
+    let replay_factor = replay_memory(&vec![1; body_partitions], &scan_partitions).max(1);
+    let max_piece_size = match context.memory_pool().memory_limit() {
+        MemoryLimit::Finite(limit) => (limit / replay_factor).max(1),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+    };
+
     let mut join_set = JoinSet::new();
-    for partition in 0..body.output_partitioning().partition_count() {
+    for partition in 0..body_partitions {
         let stream = body.execute(partition, Arc::clone(&context))?;
         let reservation =
             MemoryConsumer::new(format!("MaterializedCte[{name}][{partition}]"))
                 .with_can_spill(true)
+                .with_pressure_reclaimable(disk_spill_enabled)
                 .register(context.memory_pool());
-        let pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(reservation.consumer());
+        let pressure = disk_spill_enabled
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
         let spill_manager = spill_manager.clone();
         let buffered_rows = buffered_rows.clone();
         join_set.spawn(async move {
@@ -355,6 +369,7 @@ async fn buffer_body(
                 &spill_manager,
                 &buffered_rows,
                 pressure,
+                max_piece_size,
             )
             .await;
             (partition, result)
@@ -388,8 +403,37 @@ async fn buffer_body(
     })
 }
 
+/// Append `batch` to `file` in pieces of about `piece_size` bytes, updating
+/// `max_spilled_batch_size` with the largest spilled piece.
+fn append_batch_in_pieces(
+    file: &mut InProgressSpillFile,
+    batch: &RecordBatch,
+    piece_size: usize,
+    max_spilled_batch_size: &mut usize,
+) -> Result<()> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        let size = file.append_batch(batch)?;
+        *max_spilled_batch_size = (*max_spilled_batch_size).max(size);
+        return Ok(());
+    }
+    let size = batch.get_array_memory_size();
+    let piece_size = piece_size.max(1);
+    let piece_rows = rows.div_ceil(size.div_ceil(piece_size).max(1)).max(1);
+    for offset in (0..rows).step_by(piece_rows) {
+        let piece = batch.slice(offset, piece_rows.min(rows - offset));
+        let size = file.append_batch(&piece)?;
+        *max_spilled_batch_size = (*max_spilled_batch_size).max(size);
+    }
+    Ok(())
+}
+
 /// Move the buffered in-memory prefix to a spill file, preserving order
 /// relative to any later batches already in an in-progress spill file.
+///
+/// Batches are written in pieces no larger than the largest batch already on
+/// disk, or `max_piece_size` when nothing has been spilled yet. This keeps the
+/// replay memory needed to decode the spill file within the pool limit.
 fn spill_buffered_prefix(
     batches: &mut Vec<RecordBatch>,
     spill: &mut Option<InProgressSpillFile>,
@@ -397,6 +441,7 @@ fn spill_buffered_prefix(
     spill_manager: &SpillManager,
     max_spilled_batch_size: &mut usize,
     reservation: &MemoryReservation,
+    max_piece_size: usize,
 ) -> Result<()> {
     // Finish any in-progress spill file first; it contains batches after the
     // in-memory prefix and must be read after the new prefix file.
@@ -406,15 +451,69 @@ fn spill_buffered_prefix(
         spill_files.push(finished);
     }
 
+    let piece_size = match *max_spilled_batch_size {
+        0 => max_piece_size.max(1),
+        size => size,
+    };
     let mut file = spill_manager.create_in_progress_file("MaterializedCte")?;
     for batch in batches.drain(..) {
-        let size = file.append_batch(&batch)?;
-        *max_spilled_batch_size = (*max_spilled_batch_size).max(size);
+        append_batch_in_pieces(&mut file, &batch, piece_size, max_spilled_batch_size)?;
     }
     if let Some(finished) = file.finish()? {
         spill_files.insert(0, finished);
     }
     reservation.free();
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn handle_pressure_request(
+    request: &ConsumerPressure,
+    batches: &mut Vec<RecordBatch>,
+    spill: &mut Option<InProgressSpillFile>,
+    spill_files: &mut Vec<Arc<dyn SpillFile>>,
+    spill_manager: &SpillManager,
+    max_spilled_batch_size: &mut usize,
+    reservation: &MemoryReservation,
+    spilled: &mut bool,
+    last_spill_request_id: &mut u64,
+    deferred_request_id: &mut Option<u64>,
+    max_piece_size: usize,
+) -> Result<()> {
+    if request.spill_target_bytes == 0 {
+        if deferred_request_id.take().is_some() {
+            *last_spill_request_id = (*last_spill_request_id).max(request.request_id);
+        }
+        return Ok(());
+    }
+    if request.request_id == *last_spill_request_id
+        || *deferred_request_id == Some(request.request_id)
+    {
+        return Ok(());
+    }
+    if batches.is_empty() {
+        *last_spill_request_id = request.request_id;
+        *deferred_request_id = None;
+        return Ok(());
+    }
+    if *max_spilled_batch_size == 0 {
+        // No batch has been spilled yet. Wait for the next input batch so its
+        // spilled size can bound the pieces used for the buffered prefix.
+        *deferred_request_id = Some(request.request_id);
+        return Ok(());
+    }
+    spill_buffered_prefix(
+        batches,
+        spill,
+        spill_files,
+        spill_manager,
+        max_spilled_batch_size,
+        reservation,
+        max_piece_size,
+    )?;
+    *spilled = true;
+    *last_spill_request_id = request.request_id;
+    *deferred_request_id = None;
     Ok(())
 }
 
@@ -424,6 +523,7 @@ async fn buffer_partition(
     spill_manager: &SpillManager,
     buffered_rows: &crate::metrics::Count,
     mut pressure: Option<PressureSubscription>,
+    max_piece_size: usize,
 ) -> Result<BufferedPartition> {
     let mut batches = vec![];
     let mut spill_files = vec![];
@@ -431,24 +531,23 @@ async fn buffer_partition(
     let mut spilled = false;
     let mut max_spilled_batch_size = 0;
     let mut last_spill_request_id = 0u64;
+    let mut deferred_request_id: Option<u64> = None;
 
     let initial_request = pressure.as_ref().map(|pressure| pressure.snapshot());
-    if let Some(request) = initial_request
-        && request.spill_target_bytes > 0
-        && request.request_id != last_spill_request_id
-    {
-        if !batches.is_empty() {
-            spill_buffered_prefix(
-                &mut batches,
-                &mut spill,
-                &mut spill_files,
-                spill_manager,
-                &mut max_spilled_batch_size,
-                &reservation,
-            )?;
-            spilled = true;
-        }
-        last_spill_request_id = request.request_id;
+    if let Some(request) = initial_request {
+        handle_pressure_request(
+            &request,
+            &mut batches,
+            &mut spill,
+            &mut spill_files,
+            spill_manager,
+            &mut max_spilled_batch_size,
+            &reservation,
+            &mut spilled,
+            &mut last_spill_request_id,
+            &mut deferred_request_id,
+            max_piece_size,
+        )?;
     }
 
     loop {
@@ -461,22 +560,19 @@ async fn buffer_partition(
                     match changed {
                         Ok(()) => {
                             let request = subscription.snapshot();
-                            if request.spill_target_bytes > 0
-                                && request.request_id != last_spill_request_id
-                            {
-                                if !batches.is_empty() {
-                                    spill_buffered_prefix(
-                                        &mut batches,
-                                        &mut spill,
-                                        &mut spill_files,
-                                        spill_manager,
-                                        &mut max_spilled_batch_size,
-                                        &reservation,
-                                    )?;
-                                    spilled = true;
-                                }
-                                last_spill_request_id = request.request_id;
-                            }
+                            handle_pressure_request(
+                                &request,
+                                &mut batches,
+                                &mut spill,
+                                &mut spill_files,
+                                spill_manager,
+                                &mut max_spilled_batch_size,
+                                &reservation,
+                                &mut spilled,
+                                &mut last_spill_request_id,
+                                &mut deferred_request_id,
+                                max_piece_size,
+                            )?;
                             handled_pressure = true;
                             None
                         }
@@ -500,10 +596,55 @@ async fn buffer_partition(
             stream.next().await
         };
         let Some(batch) = next else {
+            if deferred_request_id.take().is_some() && !batches.is_empty() {
+                spill_buffered_prefix(
+                    &mut batches,
+                    &mut spill,
+                    &mut spill_files,
+                    spill_manager,
+                    &mut max_spilled_batch_size,
+                    &reservation,
+                    max_piece_size,
+                )?;
+            }
             break;
         };
         let batch = batch?;
         buffered_rows.add(batch.num_rows());
+
+        if let Some(request_id) = deferred_request_id.take() {
+            if max_spilled_batch_size == 0 {
+                // Use this batch to establish the spilled batch size, then
+                // write the buffered prefix in pieces of that size.
+                let mut file =
+                    spill_manager.create_in_progress_file("MaterializedCte")?;
+                append_batch_in_pieces(
+                    &mut file,
+                    &batch,
+                    max_piece_size,
+                    &mut max_spilled_batch_size,
+                )?;
+                if let Some(finished) = file.finish()? {
+                    spill_files.push(finished);
+                }
+                if !batches.is_empty() {
+                    spill_buffered_prefix(
+                        &mut batches,
+                        &mut spill,
+                        &mut spill_files,
+                        spill_manager,
+                        &mut max_spilled_batch_size,
+                        &reservation,
+                        max_piece_size,
+                    )?;
+                }
+                spilled = true;
+                last_spill_request_id = last_spill_request_id.max(request_id);
+                continue;
+            }
+            last_spill_request_id = last_spill_request_id.max(request_id);
+        }
+
         // Once a partition spills, every later batch goes to disk, so replay
         // keeps the order of the partition.
         if !spilled && reservation.try_grow(batch.get_array_memory_size()).is_ok() {
@@ -976,6 +1117,7 @@ mod tests {
     use arrow::array::{Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::stats::Precision;
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion_execution::memory_pool::{MemoryPool, PressureAwareMemoryPool};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::expressions::{col, lit};
@@ -1267,6 +1409,117 @@ mod tests {
                 .collect();
             assert_eq!(values, (0..6500).collect::<Vec<_>>());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pressure_spill_of_large_in_memory_batch_does_not_raise_replay_memory()
+    -> Result<()> {
+        let memory_limit = 17_500;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |range: std::ops::Range<i32>| {
+            let values = Int32Array::from_iter_values(range);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+        };
+        let mut batches = vec![batch(0..4000)?];
+        for i in 0..10 {
+            batches.push(batch(4000 + i * 250..4000 + (i + 1) * 250)?);
+        }
+        let small_batch_size = batches[1].get_array_memory_size();
+        let body = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let _exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+        let scans = [
+            scan.bind(Arc::clone(&buffer)),
+            scan.bind(Arc::clone(&buffer)),
+        ];
+
+        let pool = Arc::new(PressureAwareMemoryPool::new(memory_limit));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let mut once = buffer.materialize(Arc::clone(&context))?;
+        let output = std::future::poll_fn(|cx| once.get_shared(cx)).await?;
+        let partition = &output.partitions[0];
+        assert!(partition.batches.is_empty(), "the large batch is in memory");
+        assert!(partition.max_spilled_batch_size <= small_batch_size);
+        assert!(context.memory_pool().reserved() <= memory_limit);
+
+        for scan in &scans {
+            let batches = collect(scan.execute(0, Arc::clone(&context))?).await?;
+            let values: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    let array = b.column(0).as_any().downcast_ref::<Int32Array>();
+                    array.unwrap().values().to_vec()
+                })
+                .collect();
+            assert_eq!(values, (0..6500).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn soft_pressure_without_disk_spilling_does_not_fail() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batches = (0..10)
+            .map(|i| {
+                let values = Int32Array::from_iter_values(i * 1000..(i + 1) * 1000);
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let body = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "c"));
+        let exec = MaterializedCteExec::new(
+            body,
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Arc::clone(&buffer),
+        );
+        let scan = MaterializedCteScanExec::new(0, "c", Arc::clone(&schema), 1);
+        let pool = Arc::new(PressureAwareMemoryPool::with_watermarks(
+            8 * 1024 * 1024,
+            1,
+            0,
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let mut once = buffer.materialize(Arc::clone(&context))?;
+        let output = std::future::poll_fn(|cx| once.get_shared(cx)).await?;
+        assert!(output.partitions[0].spill_files.is_empty());
+
+        let stream = scan
+            .bind(Arc::clone(&buffer))
+            .execute(0, Arc::clone(&context))?;
+        let batches = collect(stream).await?;
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(values, (0..10_000).collect::<Vec<_>>());
+
+        drop((once, output, exec, buffer));
+        assert_eq!(context.memory_pool().reserved(), 0);
         Ok(())
     }
 }

@@ -947,8 +947,10 @@ pub(crate) fn sort_merge_join_stream(
     // The stream spills its buffered batches when it cannot grow, so a
     // pool that budgets spillable and unspillable consumers differently
     // (`FairSpillPool`) has to know it can.
+    let disk_spill_enabled = context.runtime_env().disk_manager.tmp_files_enabled();
     let reservation = MemoryConsumer::new(format!("SMJStream[{partition}]"))
         .with_can_spill(true)
+        .with_pressure_reclaimable(disk_spill_enabled)
         .register(context.memory_pool());
     let spill_manager = SpillManager::new(
         context.runtime_env(),

@@ -110,6 +110,9 @@ impl ClusteredFinalAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let metrics = ClusteredAggregateTableMetrics::new(agg, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
+        let pressure_reclaimable =
+            matches!(group_clustering_mode, GroupClusteringMode::Partial(_))
+                && context.runtime_env().disk_manager.tmp_files_enabled();
         let reservation =
             MemoryConsumer::new(format!("ClusteredFinalAggregateStream[{partition}]"))
                 // HACK: Full group clustering uses a non-spilling execution
@@ -118,6 +121,7 @@ impl ClusteredFinalAggregateStream {
                 // memory budget to suppress the bug.
                 // Bug issue: https://github.com/apache/datafusion/issues/17334
                 .with_can_spill(true)
+                .with_pressure_reclaimable(pressure_reclaimable)
                 .register(context.memory_pool());
         Self::new_with_input_and_metrics(
             agg,
@@ -192,9 +196,13 @@ impl ClusteredFinalAggregateStream {
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;
-        let pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(reservation.consumer());
+        let pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         Ok(Self {
             reservation,

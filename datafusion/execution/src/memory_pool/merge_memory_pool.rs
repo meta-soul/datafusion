@@ -257,9 +257,13 @@ impl MemoryPool for MergeMemoryPool {
 
     fn subscribe_pressure_for(
         &self,
-        consumer: &MemoryConsumer,
+        _consumer: &MemoryConsumer,
     ) -> Option<PressureSubscription> {
-        self.parent.subscribe_pressure_for(consumer)
+        // Child consumers are not registered with the parent; all child
+        // reservations share the parent consumer charged by this pool.
+        let state = self.state.lock();
+        self.parent
+            .subscribe_pressure_for(state.reservation.consumer())
     }
 
     fn set_owner_quota(&self, owner: &MemoryOwner, quota: Option<usize>) -> Result<()> {
@@ -566,5 +570,26 @@ mod tests {
         drop(pool);
         assert_eq!(parent.reserved(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn subscribe_pressure_for_child_uses_parent_consumer() {
+        use crate::memory_pool::{PressureAwareMemoryPool, PressureLevel};
+
+        let parent: Arc<dyn MemoryPool> = Arc::new(PressureAwareMemoryPool::new(1000));
+        let pool = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&parent),
+            MemoryConsumer::new("merge workspace").with_pressure_reclaimable(true),
+        ));
+        let child = MemoryConsumer::new("merge child")
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let subscription = pool
+            .subscribe_pressure_for(child.consumer())
+            .expect("child subscription should forward to the parent consumer");
+        child.try_grow(900).unwrap();
+        let snapshot = subscription.snapshot();
+        assert_eq!(snapshot.level, PressureLevel::High);
+        assert!(snapshot.spill_target_bytes > 0);
     }
 }

@@ -197,13 +197,18 @@ impl ClusteredSingleAggregateStream {
         let reservation =
             MemoryConsumer::new(format!("ClusteredSingleAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
+                .with_pressure_reclaimable(can_spill)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;
-        let pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(reservation.consumer());
+        let pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         Ok(Self {
             schema,

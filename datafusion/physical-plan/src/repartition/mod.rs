@@ -505,9 +505,12 @@ impl RepartitionExecState {
 
         let mut channels = HashMap::with_capacity(txs.len());
         for (partition, (tx, rx)) in txs.into_iter().zip(rxs).enumerate() {
+            let disk_spill_enabled =
+                context.runtime_env().disk_manager.tmp_files_enabled();
             let reservation = Arc::new(
                 MemoryConsumer::new(format!("{name}[{partition}]"))
                     .with_can_spill(true)
+                    .with_pressure_reclaimable(disk_spill_enabled)
                     .register(context.memory_pool()),
             );
 
@@ -606,8 +609,15 @@ impl RepartitionExecState {
                             sender: channels.tx[i].clone(),
                             reservation: Arc::clone(&channels.reservation),
                             pressure: context
-                                .memory_pool()
-                                .subscribe_pressure_for(channels.reservation.consumer()),
+                                .runtime_env()
+                                .disk_manager
+                                .tmp_files_enabled()
+                                .then(|| {
+                                    context.memory_pool().subscribe_pressure_for(
+                                        channels.reservation.consumer(),
+                                    )
+                                })
+                                .flatten(),
                             spill_writer: channels.spill_writers.take_for_input(i)?,
                             shared_coalescer: channels.shared_coalescer.clone(),
                         },

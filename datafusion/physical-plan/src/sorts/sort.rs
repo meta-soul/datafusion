@@ -333,6 +333,7 @@ impl ExternalSorter {
         let metrics = ExternalSorterMetrics::new(metrics, partition_id);
         let reservation = MemoryConsumer::new(format!("ExternalSorter[{partition_id}]"))
             .with_can_spill(true)
+            .with_pressure_reclaimable(runtime.disk_manager.tmp_files_enabled())
             .register(&runtime.memory_pool);
 
         let merge_name = format!("ExternalSorterMerge[{partition_id}]");
@@ -1919,8 +1920,15 @@ impl ExecutionPlan for SortExec {
                 )?;
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
                 let mut pressure = context
-                    .memory_pool()
-                    .subscribe_pressure_for(sorter.consumer());
+                    .runtime_env()
+                    .disk_manager
+                    .tmp_files_enabled()
+                    .then(|| {
+                        context
+                            .memory_pool()
+                            .subscribe_pressure_for(sorter.consumer())
+                    })
+                    .flatten();
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {

@@ -725,13 +725,20 @@ impl ExecutionPlan for NestedLoopJoinExec {
 
         // Always try to buffer all left data in memory via OnceFut. If it does not fit, the load
         // spills the left side during the same pass and the stream runs in memory-limited mode.
+        // Keep `can_spill` false to preserve the existing FairSpillPool fair-share
+        // classification; directed pressure reclaim is opted into separately when the
+        // load can actually spill to disk.
         let load_reservation =
             MemoryConsumer::new(format!("NestedLoopJoinLoad[{partition}]"))
-                .with_can_spill(can_spill)
+                .with_pressure_reclaimable(can_spill)
                 .register(context.memory_pool());
-        let load_pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(load_reservation.consumer());
+        let load_pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(load_reservation.consumer())
+            })
+            .flatten();
 
         let build_side_data = self.build_side_data.try_once(|| {
             let stream = self.left.execute(0, Arc::clone(&context))?;

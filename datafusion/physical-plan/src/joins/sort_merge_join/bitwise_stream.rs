@@ -321,8 +321,14 @@ impl BitwiseSortMergeJoinStream {
         let peak_mem_used =
             MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition);
         let pressure = runtime_env
-            .memory_pool
-            .subscribe_pressure_for(reservation.consumer());
+            .disk_manager
+            .tmp_files_enabled()
+            .then(|| {
+                runtime_env
+                    .memory_pool
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         let mut state = Self {
             join_type,
@@ -474,10 +480,44 @@ impl BitwiseSortMergeJoinStream {
         };
         if request.spill_target_bytes > 0
             && request.request_id != self.last_spill_request_id
+            && !self.inner_key_buffer.is_empty()
         {
-            if !self.inner_key_buffer.is_empty() {
-                self.spill_inner_key_buffer(writer)?;
-            }
+            self.spill_inner_key_buffer(writer)?;
+            self.last_spill_request_id = request.request_id;
+        }
+        Ok(())
+    }
+
+    /// Spill the in-memory inner key buffer into a finished spill file.
+    fn spill_inner_key_buffer_to_file(&mut self) -> Result<Option<Arc<dyn SpillFile>>> {
+        if self.inner_key_buffer.is_empty() {
+            return Ok(None);
+        }
+        let mut writer = Some(
+            self.spill_manager
+                .create_in_progress_file("semi_anti_smj_inner_key_spill")?,
+        );
+        self.spill_inner_key_buffer(&mut writer)?;
+        match writer {
+            Some(mut writer) => writer.finish(),
+            None => Ok(None),
+        }
+    }
+
+    /// Handle a directed pressure request while a filtered match group is
+    /// spanning outer batches, appending any spilled inner buffer to `spills`.
+    fn handle_pressure_with_spills(
+        &mut self,
+        spills: &mut Vec<Arc<dyn SpillFile>>,
+    ) -> Result<()> {
+        let Some(request) = self.pressure.as_ref().map(|p| p.snapshot()) else {
+            return Ok(());
+        };
+        if request.spill_target_bytes > 0
+            && request.request_id != self.last_spill_request_id
+            && let Some(spill_file) = self.spill_inner_key_buffer_to_file()?
+        {
+            spills.push(spill_file);
             self.last_spill_request_id = request.request_id;
         }
         Ok(())
@@ -502,12 +542,44 @@ impl BitwiseSortMergeJoinStream {
     }
 
     /// Fetch the next outer batch. Returns true if a batch was loaded.
-    async fn next_outer_batch(&mut self) -> Result<bool> {
+    async fn next_outer_batch(
+        &mut self,
+        mut spills: Option<&mut Vec<Arc<dyn SpillFile>>>,
+    ) -> Result<bool> {
         loop {
+            if let Some(spills) = spills.as_deref_mut() {
+                self.handle_pressure_with_spills(spills)?;
+            }
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
-            let item = self.outer.next().await;
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = if let Some(subscription) = self.pressure.as_mut() {
+                tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => handled_pressure = true,
+                            Err(_) => pressure_closed = true,
+                        }
+                        None
+                    }
+                    batch = self.outer.next() => batch,
+                }
+            } else {
+                self.outer.next().await
+            };
             self.start_join_time();
+            if pressure_closed {
+                self.pressure = None;
+                continue;
+            }
+            if handled_pressure {
+                if let Some(spills) = spills.as_deref_mut() {
+                    self.handle_pressure_with_spills(spills)?;
+                }
+                continue;
+            }
             match item {
                 None => {
                     // Release the outer input pipeline's resources.
@@ -538,12 +610,44 @@ impl BitwiseSortMergeJoinStream {
     }
 
     /// Fetch the next inner batch. Returns true if a batch was loaded.
-    async fn next_inner_batch(&mut self) -> Result<bool> {
+    async fn next_inner_batch(
+        &mut self,
+        mut writer: Option<&mut Option<InProgressSpillFile>>,
+    ) -> Result<bool> {
         loop {
+            if let Some(writer) = writer.as_deref_mut() {
+                self.handle_pressure(writer)?;
+            }
             // The child's execution time is its own, not join_time.
             self.stop_join_time();
-            let item = self.inner.next().await;
+            let mut handled_pressure = false;
+            let mut pressure_closed = false;
+            let item = if let Some(subscription) = self.pressure.as_mut() {
+                tokio::select! {
+                    biased;
+                    changed = subscription.changed() => {
+                        match changed {
+                            Ok(()) => handled_pressure = true,
+                            Err(_) => pressure_closed = true,
+                        }
+                        None
+                    }
+                    batch = self.inner.next() => batch,
+                }
+            } else {
+                self.inner.next().await
+            };
             self.start_join_time();
+            if pressure_closed {
+                self.pressure = None;
+                continue;
+            }
+            if handled_pressure {
+                if let Some(writer) = writer.as_deref_mut() {
+                    self.handle_pressure(writer)?;
+                }
+                continue;
+            }
             match item {
                 None => {
                     // Release the inner input pipeline's resources.
@@ -652,7 +756,7 @@ impl BitwiseSortMergeJoinStream {
             // into the next one; save the last key so we can check.
             let saved_inner_keys = slice_keys(&self.inner_key_arrays, num_inner - 1);
 
-            if !self.next_inner_batch().await? {
+            if !self.next_inner_batch(None).await? {
                 self.inner_batch = None;
                 return Ok(());
             }
@@ -729,7 +833,7 @@ impl BitwiseSortMergeJoinStream {
             // into the next one; save the last key so we can check.
             let saved_inner_keys = slice_keys(&self.inner_key_arrays, num_inner - 1);
 
-            if !self.next_inner_batch().await? {
+            if !self.next_inner_batch(Some(&mut writer)).await? {
                 self.inner_batch = None;
                 break;
             }
@@ -756,13 +860,13 @@ impl BitwiseSortMergeJoinStream {
     /// ops.
     async fn process_key_match_with_filter(
         &mut self,
-        spill: Option<&Arc<dyn SpillFile>>,
+        spills: &[Arc<dyn SpillFile>],
     ) -> Result<()> {
         let num_outer = self.outer_batch.as_ref().unwrap().num_rows();
 
         // buffer_inner_key_group must be called before this function
         debug_assert!(
-            !self.inner_key_buffer.is_empty() || spill.is_some(),
+            !self.inner_key_buffer.is_empty() || !spills.is_empty(),
             "process_key_match_with_filter called with no inner key data"
         );
         debug_assert!(
@@ -792,9 +896,10 @@ impl BitwiseSortMergeJoinStream {
         .count_ones();
 
         // Process spilled inner batches first asynchronously.
-        if matched_count < outer_group_len
-            && let Some(spill_file) = spill
-        {
+        for spill_file in spills {
+            if matched_count >= outer_group_len {
+                break;
+            }
             let mut spill_stream = self
                 .spill_manager
                 .read_spill_as_stream(Arc::clone(spill_file), None)?;
@@ -862,11 +967,11 @@ impl BitwiseSortMergeJoinStream {
     /// deletes the group's temp file.
     async fn process_filtered_match_loop(
         &mut self,
-        spill: Option<Arc<dyn SpillFile>>,
+        mut spills: Vec<Arc<dyn SpillFile>>,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
         loop {
-            self.process_key_match_with_filter(spill.as_ref()).await?;
+            self.process_key_match_with_filter(&spills).await?;
 
             let outer_batch = self.outer_batch.as_ref().unwrap();
             if self.outer_offset < outer_batch.num_rows() {
@@ -881,7 +986,7 @@ impl BitwiseSortMergeJoinStream {
             self.emit_outer_batch()?;
             self.emit_completed_batches(emitter).await;
 
-            if !self.next_outer_batch().await? {
+            if !self.next_outer_batch(Some(&mut spills)).await? {
                 break;
             }
             if !keys_match(
@@ -920,7 +1025,7 @@ impl BitwiseSortMergeJoinStream {
             self.emit_outer_batch()?;
             self.emit_completed_batches(emitter).await;
 
-            if !self.next_outer_batch().await? {
+            if !self.next_outer_batch(None).await? {
                 return Ok(());
             }
             if !keys_match(
@@ -945,7 +1050,8 @@ impl BitwiseSortMergeJoinStream {
             // against the outer key group, OR-ing filter results into the
             // matched bitset.
             let spill = self.buffer_inner_key_group().await?;
-            self.process_filtered_match_loop(spill, emitter).await
+            let spills = spill.into_iter().collect();
+            self.process_filtered_match_loop(spills, emitter).await
         } else {
             // Without a filter, key equality alone means every outer row in
             // the group matches; the inner rows themselves are not needed.
@@ -1060,7 +1166,7 @@ impl BitwiseSortMergeJoinStream {
                     self.emit_completed_batches(emitter).await;
                 }
                 None => {
-                    if !self.next_outer_batch().await? {
+                    if !self.next_outer_batch(None).await? {
                         return Ok(false);
                     }
                 }
@@ -1077,7 +1183,7 @@ impl BitwiseSortMergeJoinStream {
             {
                 return Ok(true);
             }
-            if !self.next_inner_batch().await? {
+            if !self.next_inner_batch(None).await? {
                 self.inner_batch = None;
                 return Ok(false);
             }
@@ -1105,7 +1211,7 @@ impl BitwiseSortMergeJoinStream {
             if is_semi {
                 break;
             }
-            if !self.next_outer_batch().await? {
+            if !self.next_outer_batch(None).await? {
                 break;
             }
         }

@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 
 mod nlj_spill_unmatched;
+mod pressure_spill;
 mod repartition_mem_limit;
 mod union_nullable_spill;
 mod view_spill_compaction;

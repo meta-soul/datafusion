@@ -547,13 +547,15 @@ impl GroupedHashAggregateStream {
         };
 
         let group_values = new_group_values(group_schema, &group_clustering)?;
+        let pressure_reclaimable = oom_mode != OutOfMemoryMode::ReportError;
         let merge_pool = Arc::new(MergeMemoryPool::new(
             Arc::clone(context.memory_pool()),
             MemoryConsumer::new(name)
                 // We interpret 'can spill' as 'can handle memory back pressure'.
                 // This value needs to be set to true for the default memory pool implementations
                 // to ensure fair application of back pressure amongst the memory consumers.
-                .with_can_spill(oom_mode != OutOfMemoryMode::ReportError),
+                .with_can_spill(pressure_reclaimable)
+                .with_pressure_reclaimable(pressure_reclaimable),
         ));
         let reservation = MemoryConsumer::new("GroupedHashAggregateStream state")
             .register(&(Arc::clone(&merge_pool) as Arc<dyn MemoryPool>));
@@ -665,25 +667,50 @@ impl Stream for GroupedHashAggregateStream {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
         loop {
-            // The legacy stream is synchronous. Check for a directed spill
+            // The legacy stream is synchronous. Check for a directed reclaim
             // request on each poll; hard-limit allocation failures remain the
             // fallback when the stream is not polled while pressure is active.
-            if matches!(&self.exec_state, ExecutionState::ReadingInput)
-                && self.oom_mode == OutOfMemoryMode::Spill
-                && let Some(pressure) = self.pressure.as_ref()
-            {
+            let pressure_request = self.pressure.as_ref().and_then(|pressure| {
                 let request = pressure.snapshot();
-                if request.spill_target_bytes > 0
-                    && request.request_id != self.last_spill_request_id
-                {
-                    if !self.group_values.is_empty() {
-                        self.spill()?;
-                        let batch_size = self.batch_size;
-                        self.clear_shrink(batch_size);
-                        self.update_memory_reservation()?;
+                (request.spill_target_bytes > 0
+                    && request.request_id != self.last_spill_request_id)
+                    .then_some(request.request_id)
+            });
+            if matches!(&self.exec_state, ExecutionState::ReadingInput)
+                && let Some(request_id) = pressure_request
+            {
+                match self.oom_mode {
+                    OutOfMemoryMode::Spill => {
+                        if !self.group_values.is_empty() {
+                            self.spill()?;
+                            let batch_size = self.batch_size;
+                            self.clear_shrink(batch_size);
+                            self.update_memory_reservation()?;
+                        }
+                        self.last_spill_request_id = request_id;
+                        continue;
                     }
-                    self.last_spill_request_id = request.request_id;
-                    continue;
+                    OutOfMemoryMode::EmitEarly => {
+                        self.last_spill_request_id = request_id;
+                        if self.group_values.len() > 1 {
+                            let n = if self.group_values.len() >= self.batch_size {
+                                self.group_values.len() / self.batch_size
+                                    * self.batch_size
+                            } else {
+                                self.group_values.len()
+                            };
+                            if let Some(emit_to) = self.group_clustering.oom_emit_to(n)
+                                && let Some(batch) = self.emit(emit_to, false)?
+                            {
+                                self.exec_state = ExecutionState::ProducingOutput(batch);
+                            }
+                        }
+                        continue;
+                    }
+                    OutOfMemoryMode::ReportError => {
+                        self.last_spill_request_id = request_id;
+                        continue;
+                    }
                 }
             }
 
@@ -1518,8 +1545,10 @@ mod tests {
     use crate::ExecutionPlan;
     use crate::aggregates::GroupClusteringMode;
     use crate::test::TestMemoryExec;
+    use crate::test::exec::BarrierExec;
     use arrow::array::{Int32Array, Int64Array, UInt32Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::PressureAwareMemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::{AggregateMetric, AggregateMetrics};
     use datafusion_functions_aggregate::{array_agg::array_agg_udaf, count::count_udaf};
@@ -1901,6 +1930,74 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_legacy_grouped_emits_early_on_soft_pressure_while_input_pending()
+    -> Result<()> {
+        let batch_size = 1024;
+        let num_groups = 4 * batch_size;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from((0..num_groups as i32).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(vec![1; num_groups])),
+            ],
+        )?;
+        let input = Arc::new(
+            BarrierExec::new(vec![vec![batch]], Arc::clone(&schema))
+                .without_start_barrier()
+                .with_finish_barrier()
+                .with_log(false),
+        );
+        let group_expr = vec![(col("group_col", &schema)?, "group_col".to_string())];
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("count_value")
+                .build()?,
+        )];
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(group_expr),
+            aggr_expr,
+            vec![None],
+            Arc::clone(&input) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&schema),
+        )?;
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_pool(Arc::new(PressureAwareMemoryPool::with_watermarks(
+                8 * 1024 * 1024,
+                1,
+                0,
+            )))
+            .build_arc()?;
+        let mut task_ctx = TaskContext::default().with_runtime(runtime);
+        let session_config = task_ctx.session_config().clone().set(
+            "datafusion.execution.batch_size",
+            &datafusion_common::ScalarValue::UInt64(Some(batch_size as u64)),
+        );
+        task_ctx = task_ctx.with_session_config(session_config);
+        let task_ctx = Arc::new(task_ctx);
+
+        let mut stream = GroupedHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("directed pressure did not trigger an early emit")
+            .expect("stream ended early")?;
+        assert!(first.num_rows() > 0);
+
+        input.wait_finish().await;
+        let mut total_rows = first.num_rows();
+        while let Some(batch) = stream.next().await {
+            total_rows += batch?.num_rows();
+        }
+        assert_eq!(total_rows, num_groups);
         Ok(())
     }
 }

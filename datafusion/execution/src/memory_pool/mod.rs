@@ -264,8 +264,9 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
 
     /// Mark all consumers of `owner` as cancelled.
     ///
-    /// Cancellation stops new allocations but does not subtract memory held by
-    /// live reservations; RAII drop releases it.
+    /// Fallible allocations through [`MemoryPool::try_grow`] are rejected
+    /// after cancellation. Infallible [`MemoryPool::grow`] and existing
+    /// reservations are unaffected; RAII drop releases held memory.
     fn cancel_owner(&self, _owner: &MemoryOwner) {}
 
     /// Return whether `owner` has been marked cancelled.
@@ -315,6 +316,7 @@ pub struct MemoryConsumer {
     class: ConsumerClass,
     class_explicit: bool,
     pressure_policy: PressurePolicy,
+    pressure_reclaimable: bool,
 }
 
 impl PartialEq for MemoryConsumer {
@@ -329,6 +331,7 @@ impl PartialEq for MemoryConsumer {
             assert_eq!(self.class, other.class);
             assert_eq!(self.class_explicit, other.class_explicit);
             assert_eq!(self.pressure_policy, other.pressure_policy);
+            assert_eq!(self.pressure_reclaimable, other.pressure_reclaimable);
         }
 
         is_same_id
@@ -346,6 +349,7 @@ impl Hash for MemoryConsumer {
         self.class.hash(state);
         self.class_explicit.hash(state);
         self.pressure_policy.hash(state);
+        self.pressure_reclaimable.hash(state);
     }
 }
 
@@ -365,6 +369,7 @@ impl MemoryConsumer {
             class: ConsumerClass::default(),
             class_explicit: false,
             pressure_policy: PressurePolicy::default(),
+            pressure_reclaimable: false,
         }
     }
 
@@ -380,6 +385,7 @@ impl MemoryConsumer {
             class: self.class,
             class_explicit: self.class_explicit,
             pressure_policy: self.pressure_policy,
+            pressure_reclaimable: self.pressure_reclaimable,
         }
     }
 
@@ -437,6 +443,7 @@ impl MemoryConsumer {
             class,
             class_explicit: true,
             pressure_policy: self.pressure_policy,
+            pressure_reclaimable: self.pressure_reclaimable,
         }
     }
 
@@ -444,6 +451,23 @@ impl MemoryConsumer {
     pub fn with_pressure_policy(mut self, pressure_policy: PressurePolicy) -> Self {
         self.pressure_policy = pressure_policy;
         self
+    }
+
+    /// Opt this consumer into directed pressure reclaim.
+    ///
+    /// A pool that publishes directed pressure may ask only consumers with
+    /// `pressure_reclaimable` set to release memory. This is independent of
+    /// [`Self::with_can_spill`]: an operator may be able to spill to disk
+    /// without handling directed pressure, or handle pressure (for example by
+    /// emitting partial state early) without writing spill files.
+    pub fn with_pressure_reclaimable(mut self, pressure_reclaimable: bool) -> Self {
+        self.pressure_reclaimable = pressure_reclaimable;
+        self
+    }
+
+    /// Return whether this consumer handles directed pressure reclaim.
+    pub fn pressure_reclaimable(&self) -> bool {
+        self.pressure_reclaimable
     }
 
     /// Return the owner metadata of this consumer.

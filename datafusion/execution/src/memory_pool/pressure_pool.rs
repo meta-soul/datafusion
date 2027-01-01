@@ -21,10 +21,14 @@ use super::{
 /// Memory pool with a hard limit, soft/high/low watermarks, and directed
 /// reclaim notifications.
 ///
-/// Soft pressure never rejects an allocation that fits within the hard limit
-/// and owner quota. Instead, it selects reclaimable consumers and publishes a
+/// With the default [`PressurePolicy::NotifyOnly`] policy, soft pressure never
+/// rejects an allocation that fits within the hard limit and owner quota.
+/// Instead, it selects reclaimable consumers and publishes a
 /// [`ConsumerPressure`] target that each consumer can observe through
-/// [`MemoryPool::subscribe_pressure_for`].
+/// [`MemoryPool::subscribe_pressure_for`]. Consumers that opt into
+/// [`PressurePolicy::SpillOnTryGrow`] may receive a
+/// [`MemoryPressureError::SpillRequested`] error from `try_grow` once per
+/// pressure epoch so they can spill and retry.
 #[derive(Debug)]
 pub struct PressureAwareMemoryPool {
     hard_limit: usize,
@@ -46,7 +50,7 @@ struct PoolState {
 
 #[derive(Debug)]
 struct ConsumerState {
-    can_spill: bool,
+    pressure_reclaimable: bool,
     class: ConsumerClass,
     pressure_policy: PressurePolicy,
     owner_key: OwnerKey,
@@ -175,8 +179,9 @@ impl PressureAwareMemoryPool {
 
     /// Mark all consumers of `owner` as cancelled.
     ///
-    /// Cancellation stops new allocations but does not subtract memory that is
-    /// still held by live reservations. Those bytes are released by RAII drop.
+    /// Fallible allocations through [`MemoryPool::try_grow`] are rejected
+    /// after cancellation. Infallible growth and memory that is still held by
+    /// live reservations are unaffected; those bytes are released by RAII drop.
     pub fn cancel_owner(&self, owner: &MemoryOwner) {
         let key = OwnerKey::from_owner(owner);
         self.state.lock().cancelled.insert(key);
@@ -199,17 +204,23 @@ impl PressureAwareMemoryPool {
         &self,
         st: &mut PoolState,
         old_level: PressureLevel,
-        force_reclaim: bool,
+        force_reclaim_bytes: Option<usize>,
         notifications: &mut NotificationMap,
     ) {
         let over_quota = st.any_owner_over_explicit_quota();
-        if !st.pressure && (st.used > self.soft_limit || over_quota || force_reclaim) {
+        let forced = force_reclaim_bytes.is_some();
+        if !st.pressure && (st.used > self.soft_limit || over_quota || forced) {
             st.pressure = true;
             st.pressure_epoch = st.pressure_epoch.wrapping_add(1);
         }
 
         if st.pressure {
-            if st.used <= self.low_watermark && !st.any_owner_over_explicit_quota() {
+            let pending: usize = st
+                .consumers
+                .values()
+                .map(|consumer| consumer.pending_spill_target)
+                .sum();
+            if st.used <= self.low_watermark && !over_quota && !forced && pending == 0 {
                 st.pressure = false;
                 clear_targets(st, self.hard_limit, notifications);
             } else {
@@ -218,7 +229,7 @@ impl PressureAwareMemoryPool {
                     self.soft_limit,
                     self.low_watermark,
                     self.hard_limit,
-                    force_reclaim,
+                    force_reclaim_bytes.unwrap_or(0),
                     notifications,
                 );
             }
@@ -300,7 +311,7 @@ impl PoolState {
         self.consumers.insert(
             id,
             ConsumerState {
-                can_spill: consumer.can_spill(),
+                pressure_reclaimable: consumer.pressure_reclaimable(),
                 class: consumer.class(),
                 pressure_policy: consumer.pressure_policy(),
                 owner_key,
@@ -318,13 +329,6 @@ impl PoolState {
         self.owners
             .values()
             .any(|owner| owner.quota.is_some_and(|quota| owner.used > quota))
-    }
-
-    fn quota_excess(&self) -> usize {
-        self.owners
-            .values()
-            .filter_map(|owner| owner.quota.map(|quota| owner.used.saturating_sub(quota)))
-            .sum()
     }
 
     fn owner_soft_quota(&self, key: &OwnerKey, soft_limit: usize) -> usize {
@@ -364,20 +368,55 @@ impl PoolState {
     }
 }
 
-fn queue_notification(
-    st: &PoolState,
+fn assign_target(
+    st: &mut PoolState,
     hard_limit: usize,
     consumer_id: usize,
     target_bytes: usize,
     notifications: &mut NotificationMap,
 ) {
-    let Some(consumer) = st.consumers.get(&consumer_id) else {
+    let level = st.level(hard_limit);
+    let epoch = st.pressure_epoch;
+    let Some(consumer) = st.consumers.get_mut(&consumer_id) else {
         return;
     };
+    if consumer.pending_spill_target == target_bytes {
+        return;
+    }
+    consumer.pending_spill_target = target_bytes;
+    consumer.spill_request_id = consumer.spill_request_id.wrapping_add(1);
     let value = ConsumerPressure {
-        level: st.level(hard_limit),
-        epoch: st.pressure_epoch,
+        level,
+        epoch,
         spill_target_bytes: target_bytes,
+        request_id: consumer.spill_request_id,
+        hard_limit,
+    };
+    notifications.insert(
+        consumer_id,
+        ConsumerNotification {
+            tx: consumer.pressure_tx.clone(),
+            value,
+        },
+    );
+}
+
+fn notify_target(
+    st: &mut PoolState,
+    hard_limit: usize,
+    consumer_id: usize,
+    notifications: &mut NotificationMap,
+) {
+    let level = st.level(hard_limit);
+    let epoch = st.pressure_epoch;
+    let Some(consumer) = st.consumers.get_mut(&consumer_id) else {
+        return;
+    };
+    consumer.spill_request_id = consumer.spill_request_id.wrapping_add(1);
+    let value = ConsumerPressure {
+        level,
+        epoch,
+        spill_target_bytes: consumer.pending_spill_target,
         request_id: consumer.spill_request_id,
         hard_limit,
     };
@@ -405,7 +444,7 @@ fn queue_level_change(
                 value: ConsumerPressure {
                     level,
                     epoch,
-                    spill_target_bytes: 0,
+                    spill_target_bytes: consumer.pending_spill_target,
                     request_id: consumer.spill_request_id,
                     hard_limit,
                 },
@@ -420,18 +459,13 @@ fn clear_targets(
 ) {
     let consumers_to_notify: Vec<usize> = st
         .consumers
-        .iter_mut()
+        .iter()
         .filter_map(|(&consumer_id, consumer)| {
-            if consumer.pending_spill_target == 0 {
-                None
-            } else {
-                consumer.pending_spill_target = 0;
-                Some(consumer_id)
-            }
+            (consumer.pending_spill_target > 0).then_some(consumer_id)
         })
         .collect();
     for consumer_id in consumers_to_notify {
-        queue_notification(st, hard_limit, consumer_id, 0, notifications);
+        assign_target(st, hard_limit, consumer_id, 0, notifications);
     }
 }
 
@@ -440,27 +474,104 @@ fn plan_and_assign(
     soft_limit: usize,
     low_watermark: usize,
     hard_limit: usize,
-    force_reclaim: bool,
+    force_reclaim_bytes: usize,
     notifications: &mut NotificationMap,
 ) {
-    let desired = st.used.saturating_sub(low_watermark).max(st.quota_excess());
+    // Explicit owner quotas are enforced against the owner that exceeded its
+    // quota. Releasing another owner's memory cannot satisfy that quota.
+    let quota_excesses: Vec<(OwnerKey, usize)> = st
+        .owners
+        .iter()
+        .filter_map(|(key, owner)| {
+            let quota = owner.quota?;
+            let excess = owner.used.saturating_sub(quota);
+            (excess > 0).then(|| (key.clone(), excess))
+        })
+        .collect();
+    for (owner_key, excess) in quota_excesses {
+        let Some(owner) = st.owners.get(&owner_key) else {
+            continue;
+        };
+        let owner_pending: usize = owner
+            .consumers
+            .iter()
+            .filter_map(|id| st.consumers.get(id))
+            .map(|consumer| consumer.pending_spill_target)
+            .sum();
+        let mut remaining = excess.saturating_sub(owner_pending);
+        if remaining == 0 {
+            continue;
+        }
+        let mut candidates: Vec<Candidate> = owner
+            .consumers
+            .iter()
+            .filter_map(|&consumer_id| {
+                let consumer = st.consumers.get(&consumer_id)?;
+                if !consumer.pressure_reclaimable {
+                    return None;
+                }
+                let available =
+                    consumer.used.saturating_sub(consumer.pending_spill_target);
+                if available == 0 {
+                    return None;
+                }
+                Some(Candidate {
+                    consumer_id,
+                    available,
+                    class_rank: consumer.class.reclaim_rank(),
+                    priority: owner.priority,
+                    over_quota: true,
+                    is_progress: true,
+                })
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| {
+            (
+                candidate.class_rank,
+                priority_order(candidate.priority),
+                Reverse(candidate.available),
+            )
+        });
+        for candidate in candidates {
+            if remaining == 0 {
+                break;
+            }
+            let target = candidate.available.min(remaining);
+            if target == 0 {
+                continue;
+            }
+            let current = st
+                .consumers
+                .get(&candidate.consumer_id)
+                .map_or(0, |consumer| consumer.pending_spill_target);
+            assign_target(
+                st,
+                hard_limit,
+                candidate.consumer_id,
+                current.saturating_add(target),
+                notifications,
+            );
+            remaining -= target;
+        }
+    }
+
+    let desired = st
+        .used
+        .saturating_sub(low_watermark)
+        .max(force_reclaim_bytes);
     let total_pending: usize = st
         .consumers
         .values()
         .map(|consumer| consumer.pending_spill_target)
         .sum();
-    let mut remaining = if force_reclaim {
-        desired
-    } else {
-        desired.saturating_sub(total_pending)
-    };
+    let mut remaining = desired.saturating_sub(total_pending);
     if remaining == 0 {
         return;
     }
 
     let mut candidates = Vec::new();
     for (&consumer_id, consumer) in &st.consumers {
-        if !consumer.can_spill {
+        if !consumer.pressure_reclaimable {
             continue;
         }
         let available = consumer.used.saturating_sub(consumer.pending_spill_target);
@@ -469,9 +580,6 @@ fn plan_and_assign(
         }
         let over_quota = st.owner_over_soft_quota(&consumer.owner_key, soft_limit);
         let is_progress = st.is_progress_owner(&consumer.owner_key);
-        if is_progress && !over_quota {
-            continue;
-        }
         let priority = st
             .owners
             .get(&consumer.owner_key)
@@ -486,6 +594,8 @@ fn plan_and_assign(
         });
     }
 
+    // Progress owners are reclaimed last, but still considered if other
+    // consumers cannot satisfy a hard-limit or explicit reclaim requirement.
     candidates.sort_by_key(|candidate| {
         (
             candidate.is_progress,
@@ -496,8 +606,6 @@ fn plan_and_assign(
         )
     });
 
-    let level = st.level(hard_limit);
-    let epoch = st.pressure_epoch;
     for candidate in candidates {
         if remaining == 0 {
             break;
@@ -506,26 +614,16 @@ fn plan_and_assign(
         if target == 0 {
             continue;
         }
-        let Some(consumer) = st.consumers.get_mut(&candidate.consumer_id) else {
-            continue;
-        };
-        consumer.pending_spill_target =
-            consumer.pending_spill_target.saturating_add(target);
-        consumer.spill_request_id = consumer.spill_request_id.wrapping_add(1);
-        let pending = consumer.pending_spill_target;
-        let value = ConsumerPressure {
-            level,
-            epoch,
-            spill_target_bytes: pending,
-            request_id: consumer.spill_request_id,
+        let current = st
+            .consumers
+            .get(&candidate.consumer_id)
+            .map_or(0, |consumer| consumer.pending_spill_target);
+        assign_target(
+            st,
             hard_limit,
-        };
-        notifications.insert(
             candidate.consumer_id,
-            ConsumerNotification {
-                tx: consumer.pressure_tx.clone(),
-                value,
-            },
+            current.saturating_add(target),
+            notifications,
         );
         remaining -= target;
     }
@@ -559,41 +657,33 @@ impl MemoryPool for PressureAwareMemoryPool {
 
     fn unregister(&self, consumer: &MemoryConsumer) {
         let mut notifications = NotificationMap::new();
-        let snapshot;
-        {
-            let mut st = self.state.lock();
-            let old_level = st.level(self.hard_limit);
-            let mut changed = false;
-            if let Some(state) = st.consumers.remove(&consumer.id()) {
-                changed = true;
-                let leftover = state.used;
-                st.used = st.used.saturating_sub(leftover);
-                let owner_key = state.owner_key;
-                let mut remove_owner = false;
-                if let Some(owner) = st.owners.get_mut(&owner_key) {
-                    owner.used = owner.used.saturating_sub(leftover);
-                    owner.consumers.remove(&consumer.id());
-                    remove_owner = owner.consumers.is_empty()
-                        && owner.used == 0
-                        && owner.quota.is_none();
-                }
-                if remove_owner {
-                    st.owners.remove(&owner_key);
-                }
-                if !st.owners.contains_key(&owner_key) {
-                    st.cancelled.remove(&owner_key);
-                }
+        let mut st = self.state.lock();
+        let old_level = st.level(self.hard_limit);
+        let mut changed = false;
+        if let Some(state) = st.consumers.remove(&consumer.id()) {
+            changed = true;
+            let leftover = state.used;
+            st.used = st.used.saturating_sub(leftover);
+            let owner_key = state.owner_key;
+            let mut remove_owner = false;
+            if let Some(owner) = st.owners.get_mut(&owner_key) {
+                owner.used = owner.used.saturating_sub(leftover);
+                owner.consumers.remove(&consumer.id());
+                remove_owner = owner.consumers.is_empty()
+                    && owner.used == 0
+                    && owner.quota.is_none();
             }
-            if changed {
-                self.refresh_pressure_locked(
-                    &mut st,
-                    old_level,
-                    false,
-                    &mut notifications,
-                );
+            if remove_owner {
+                st.owners.remove(&owner_key);
             }
-            snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
+            if !st.owners.contains_key(&owner_key) {
+                st.cancelled.remove(&owner_key);
+            }
         }
+        if changed {
+            self.refresh_pressure_locked(&mut st, old_level, None, &mut notifications);
+        }
+        let snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
         self.publish(snapshot, notifications);
     }
 
@@ -603,29 +693,25 @@ impl MemoryPool for PressureAwareMemoryPool {
         }
         let consumer = reservation.consumer();
         let mut notifications = NotificationMap::new();
-        let snapshot;
-        {
-            let mut st = self.state.lock();
-            let old_level = st.level(self.hard_limit);
-            let epoch = st.pressure_epoch;
-            let consumer_id =
-                st.ensure_consumer(consumer, old_level, epoch, self.hard_limit);
-            let owner_key = st
-                .consumers
-                .get(&consumer_id)
-                .expect("consumer was just ensured")
-                .owner_key
-                .clone();
-            st.used = st.used.saturating_add(additional);
-            if let Some(state) = st.consumers.get_mut(&consumer_id) {
-                state.used = state.used.saturating_add(additional);
-            }
-            if let Some(owner) = st.owners.get_mut(&owner_key) {
-                owner.used = owner.used.saturating_add(additional);
-            }
-            self.refresh_pressure_locked(&mut st, old_level, false, &mut notifications);
-            snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
+        let mut st = self.state.lock();
+        let old_level = st.level(self.hard_limit);
+        let epoch = st.pressure_epoch;
+        let consumer_id = st.ensure_consumer(consumer, old_level, epoch, self.hard_limit);
+        let owner_key = st
+            .consumers
+            .get(&consumer_id)
+            .expect("consumer was just ensured")
+            .owner_key
+            .clone();
+        st.used = st.used.saturating_add(additional);
+        if let Some(state) = st.consumers.get_mut(&consumer_id) {
+            state.used = state.used.saturating_add(additional);
         }
+        if let Some(owner) = st.owners.get_mut(&owner_key) {
+            owner.used = owner.used.saturating_add(additional);
+        }
+        self.refresh_pressure_locked(&mut st, old_level, None, &mut notifications);
+        let snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
         self.publish(snapshot, notifications);
     }
 
@@ -635,31 +721,38 @@ impl MemoryPool for PressureAwareMemoryPool {
         }
         let consumer = reservation.consumer();
         let mut notifications = NotificationMap::new();
-        let snapshot;
-        {
-            let mut st = self.state.lock();
-            let old_level = st.level(self.hard_limit);
-            let epoch = st.pressure_epoch;
-            let consumer_id =
-                st.ensure_consumer(consumer, old_level, epoch, self.hard_limit);
-            let owner_key = st
-                .consumers
-                .get(&consumer_id)
-                .expect("consumer was just ensured")
-                .owner_key
-                .clone();
-            st.used = st.used.saturating_sub(shrink);
-            if let Some(state) = st.consumers.get_mut(&consumer_id) {
-                state.used = state.used.saturating_sub(shrink);
-                state.pending_spill_target =
-                    state.pending_spill_target.saturating_sub(shrink);
-            }
-            if let Some(owner) = st.owners.get_mut(&owner_key) {
-                owner.used = owner.used.saturating_sub(shrink);
-            }
-            self.refresh_pressure_locked(&mut st, old_level, false, &mut notifications);
-            snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
+        let mut st = self.state.lock();
+        let old_level = st.level(self.hard_limit);
+        let epoch = st.pressure_epoch;
+        let consumer_id = st.ensure_consumer(consumer, old_level, epoch, self.hard_limit);
+        let owner_key = st
+            .consumers
+            .get(&consumer_id)
+            .expect("consumer was just ensured")
+            .owner_key
+            .clone();
+        let old_pending = st
+            .consumers
+            .get(&consumer_id)
+            .map_or(0, |state| state.pending_spill_target);
+        st.used = st.used.saturating_sub(shrink);
+        if let Some(state) = st.consumers.get_mut(&consumer_id) {
+            state.used = state.used.saturating_sub(shrink);
+            state.pending_spill_target =
+                state.pending_spill_target.saturating_sub(shrink);
         }
+        if let Some(owner) = st.owners.get_mut(&owner_key) {
+            owner.used = owner.used.saturating_sub(shrink);
+        }
+        self.refresh_pressure_locked(&mut st, old_level, None, &mut notifications);
+        let new_pending = st
+            .consumers
+            .get(&consumer_id)
+            .map_or(0, |state| state.pending_spill_target);
+        if new_pending != old_pending && !notifications.contains_key(&consumer_id) {
+            notify_target(&mut st, self.hard_limit, consumer_id, &mut notifications);
+        }
+        let snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
         self.publish(snapshot, notifications);
     }
 
@@ -696,10 +789,18 @@ impl MemoryPool for PressureAwareMemoryPool {
         }
 
         if st.used.saturating_add(additional) > self.hard_limit {
-            self.refresh_pressure_locked(&mut st, old_level, true, &mut notifications);
+            let deficit = st
+                .used
+                .saturating_add(additional)
+                .saturating_sub(self.hard_limit);
+            self.refresh_pressure_locked(
+                &mut st,
+                old_level,
+                Some(deficit),
+                &mut notifications,
+            );
             let snapshot =
                 st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
-            drop(st);
             self.publish(snapshot, notifications);
             return Err(MemoryPressureError::HardLimitExceeded {
                 requested: additional,
@@ -711,7 +812,7 @@ impl MemoryPool for PressureAwareMemoryPool {
         if st.pressure {
             let epoch = st.pressure_epoch;
             let should_request = st.consumers.get(&consumer_id).is_some_and(|state| {
-                state.can_spill
+                state.pressure_reclaimable
                     && state.pressure_policy == PressurePolicy::SpillOnTryGrow
                     && state.used > 0
                     && state.spill_epoch != epoch
@@ -738,9 +839,8 @@ impl MemoryPool for PressureAwareMemoryPool {
         if let Some(owner) = st.owners.get_mut(&owner_key) {
             owner.used = owner.used.saturating_add(additional);
         }
-        self.refresh_pressure_locked(&mut st, old_level, false, &mut notifications);
+        self.refresh_pressure_locked(&mut st, old_level, None, &mut notifications);
         let snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
-        drop(st);
         self.publish(snapshot, notifications);
         Ok(())
     }
@@ -772,24 +872,21 @@ impl MemoryPool for PressureAwareMemoryPool {
     fn set_owner_quota(&self, owner: &MemoryOwner, quota: Option<usize>) -> Result<()> {
         let key = OwnerKey::from_owner(owner);
         let mut notifications = NotificationMap::new();
-        let snapshot;
-        {
-            let mut st = self.state.lock();
-            let old_level = st.level(self.hard_limit);
-            let state = st.owners.entry(key).or_insert_with(|| OwnerState {
-                used: 0,
-                quota: None,
-                priority: owner.priority,
-                consumers: HashSet::new(),
-            });
-            state.quota = quota;
-            if state.priority.is_none() {
-                state.priority = owner.priority;
-            }
-            let force = st.any_owner_over_explicit_quota();
-            self.refresh_pressure_locked(&mut st, old_level, force, &mut notifications);
-            snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
+        let mut st = self.state.lock();
+        let old_level = st.level(self.hard_limit);
+        let state = st.owners.entry(key).or_insert_with(|| OwnerState {
+            used: 0,
+            quota: None,
+            priority: owner.priority,
+            consumers: HashSet::new(),
+        });
+        state.quota = quota;
+        if state.priority.is_none() {
+            state.priority = owner.priority;
         }
+        let force = st.any_owner_over_explicit_quota().then_some(0);
+        self.refresh_pressure_locked(&mut st, old_level, force, &mut notifications);
+        let snapshot = st.snapshot(self.soft_limit, self.low_watermark, self.hard_limit);
         self.publish(snapshot, notifications);
         Ok(())
     }
@@ -839,6 +936,7 @@ mod tests {
         let a = MemoryConsumer::new("a")
             .with_owner(MemoryOwner::new().with_query_id("q1"))
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let pressure = pool
             .subscribe_pressure_for(a.consumer())
@@ -878,6 +976,7 @@ mod tests {
         let a = MemoryConsumer::new("a")
             .with_owner(MemoryOwner::new().with_query_id("q1"))
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .with_pressure_policy(PressurePolicy::SpillOnTryGrow)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
 
@@ -906,10 +1005,12 @@ mod tests {
         let high_reservation = MemoryConsumer::new("high")
             .with_owner(high)
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let low_reservation = MemoryConsumer::new("low")
             .with_owner(low)
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let high_pressure = pool
             .subscribe_pressure_for(high_reservation.consumer())
@@ -943,6 +1044,7 @@ mod tests {
         let reservation = MemoryConsumer::new("a")
             .with_owner(owner.clone())
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         reservation.try_grow(300).unwrap();
         pool.set_owner_quota(&owner, Some(200)).unwrap();
@@ -981,6 +1083,7 @@ mod tests {
         let pool = pool(1000);
         let reservation = MemoryConsumer::new("a")
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let mut pressure = pool.subscribe_pressure_for(reservation.consumer()).unwrap();
         let task = tokio::spawn(async move {
@@ -1005,10 +1108,12 @@ mod tests {
         let low_reservation = MemoryConsumer::new("low")
             .with_owner(low)
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let high_reservation = MemoryConsumer::new("high")
             .with_owner(high)
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let low_pressure = pool
             .subscribe_pressure_for(low_reservation.consumer())
@@ -1021,5 +1126,105 @@ mod tests {
         let err = high_reservation.try_grow(100).unwrap_err();
         assert!(err.to_string().contains("hard limit"));
         assert!(low_pressure.snapshot().spill_target_bytes > 0);
+    }
+
+    #[test]
+    fn shrink_publishes_reduced_target() {
+        let pool = pool(1000);
+        let low = MemoryOwner::new()
+            .with_query_id("low")
+            .with_priority(QueryPriority::new(10, 1));
+        let high = MemoryOwner::new()
+            .with_query_id("high")
+            .with_priority(QueryPriority::new(1, 1));
+        let low_reservation = MemoryConsumer::new("low")
+            .with_owner(low)
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let high_reservation = MemoryConsumer::new("high")
+            .with_owner(high)
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let low_pressure = pool
+            .subscribe_pressure_for(low_reservation.consumer())
+            .unwrap();
+        let high_pressure = pool
+            .subscribe_pressure_for(high_reservation.consumer())
+            .unwrap();
+
+        low_reservation.try_grow(300).unwrap();
+        high_reservation.try_grow(600).unwrap();
+        assert_eq!(low_pressure.snapshot().spill_target_bytes, 300);
+        assert_eq!(high_pressure.snapshot().spill_target_bytes, 100);
+
+        low_reservation.shrink(300);
+        assert_eq!(low_pressure.snapshot().spill_target_bytes, 0);
+        assert_eq!(high_pressure.snapshot().spill_target_bytes, 100);
+    }
+
+    #[test]
+    fn quota_excess_targets_over_quota_owner() {
+        let pool = pool(1000);
+        let high = MemoryOwner::new()
+            .with_query_id("high")
+            .with_priority(QueryPriority::new(1, 1));
+        let low = MemoryOwner::new()
+            .with_query_id("low")
+            .with_priority(QueryPriority::new(10, 1));
+        let high_reservation = MemoryConsumer::new("high")
+            .with_owner(high.clone())
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let low_reservation = MemoryConsumer::new("low")
+            .with_owner(low)
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let high_pressure = pool
+            .subscribe_pressure_for(high_reservation.consumer())
+            .unwrap();
+        let low_pressure = pool
+            .subscribe_pressure_for(low_reservation.consumer())
+            .unwrap();
+
+        high_reservation.try_grow(200).unwrap();
+        low_reservation.try_grow(200).unwrap();
+        pool.set_owner_quota(&high, Some(100)).unwrap();
+
+        assert_eq!(high_pressure.snapshot().spill_target_bytes, 100);
+        assert_eq!(low_pressure.snapshot().spill_target_bytes, 0);
+    }
+
+    #[test]
+    fn hard_limit_failure_below_low_watermark_targets_holder() {
+        let pool = pool(1000);
+        let holder = MemoryConsumer::new("holder")
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let requester = MemoryConsumer::new("requester")
+            .with_pressure_reclaimable(true)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let holder_pressure = pool.subscribe_pressure_for(holder.consumer()).unwrap();
+
+        holder.try_grow(400).unwrap();
+        assert_eq!(
+            pool.pressure_snapshot().unwrap().level,
+            PressureLevel::Normal
+        );
+        let err = requester.try_grow(700).unwrap_err();
+        assert!(err.to_string().contains("hard limit"));
+        assert_eq!(holder_pressure.snapshot().spill_target_bytes, 100);
+    }
+
+    #[test]
+    fn pressure_reclaim_is_separate_from_can_spill() {
+        let pool = pool(1000);
+        let reservation = MemoryConsumer::new("disk-only")
+            .with_can_spill(true)
+            .with_pressure_reclaimable(false)
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let pressure = pool.subscribe_pressure_for(reservation.consumer()).unwrap();
+        reservation.try_grow(900).unwrap();
+        assert_eq!(pool.pressure_snapshot().unwrap().level, PressureLevel::High);
+        assert_eq!(pressure.snapshot().spill_target_bytes, 0);
     }
 }

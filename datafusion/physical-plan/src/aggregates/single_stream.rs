@@ -198,13 +198,18 @@ impl SingleHashAggregateStream {
         let reservation =
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
+                .with_pressure_reclaimable(can_spill)
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;
-        let pressure = context
-            .memory_pool()
-            .subscribe_pressure_for(reservation.consumer());
+        let pressure = can_spill
+            .then(|| {
+                context
+                    .memory_pool()
+                    .subscribe_pressure_for(reservation.consumer())
+            })
+            .flatten();
 
         Ok(Self {
             reservation,
@@ -586,6 +591,7 @@ mod tests {
                 .with_finish_barrier()
                 .with_log(false),
         );
+        let input_exec = Arc::<BarrierExec>::clone(&input) as Arc<dyn ExecutionPlan>;
         let aggregate = AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(vec![(col("g", &schema)?, "g".into())]),
@@ -596,7 +602,7 @@ mod tests {
                     .build()?,
             )],
             vec![None],
-            input.clone(),
+            input_exec,
             Arc::clone(&schema),
         )?;
 

@@ -55,16 +55,16 @@ impl TaskMemoryPool {
     fn translated(&self, consumer: &MemoryConsumer) -> MemoryConsumer {
         let mut owner = consumer.owner().clone();
         if owner.query_id.is_none() {
-            owner.query_id = self.owner.query_id.clone();
+            owner.query_id.clone_from(&self.owner.query_id);
         }
         if owner.priority.is_none() {
             owner.priority = self.owner.priority;
         }
         if owner.task_id.is_none() {
-            owner.task_id = self.owner.task_id.clone();
+            owner.task_id.clone_from(&self.owner.task_id);
         }
         if owner.operator.is_none() {
-            owner.operator = self.owner.operator.clone();
+            owner.operator.clone_from(&self.owner.operator);
         }
         if owner.partition.is_none() {
             owner.partition = self.owner.partition;
@@ -171,6 +171,7 @@ mod tests {
         ));
         let reservation = MemoryConsumer::new("writer")
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         reservation.try_grow(300).unwrap();
         let pressure = pool
@@ -196,6 +197,7 @@ mod tests {
             .with_owner(explicit_owner.clone())
             .with_class(ConsumerClass::Execution)
             .with_can_spill(true)
+            .with_pressure_reclaimable(true)
             .with_pressure_policy(PressurePolicy::SpillOnTryGrow)
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         reservation.try_grow(300).unwrap();
@@ -206,6 +208,7 @@ mod tests {
         // Explicit class and pressure policy are preserved through the wrapper.
         let translated = pool.translated(reservation.consumer());
         assert_eq!(translated.class(), ConsumerClass::Execution);
+        assert!(translated.pressure_reclaimable());
         assert_eq!(translated.pressure_policy(), PressurePolicy::SpillOnTryGrow);
         assert_eq!(translated.owner().query_id.as_deref(), Some("explicit"));
     }
